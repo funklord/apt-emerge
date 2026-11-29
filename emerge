@@ -1781,6 +1781,10 @@ def npm_range_holds(text, version):
 	A pre-release bound is compared as below its release, which is all a
 	release ever needs of one."""
 	text = re.sub(r"(<=|>=|<|>|=|~>|~|\^)\s+", r"\1", text.strip())
+	# Every alternative is read before any is judged, as node-semver
+	# does: `<12 || ~10-rc.0` held at 10.0.0 where node-semver refuses
+	# the range (measured against /usr/share/nodejs/semver, 2026-11-29).
+	alternatives = []
 	for alternative in text.split("||"):
 		alternative = alternative.strip()
 		h = re.fullmatch(r"(\S+)\s+-\s+(\S+)", alternative)
@@ -1796,7 +1800,9 @@ def npm_range_holds(text, version):
 		else:
 			for simple in alternative.split():
 				comps += _npm_comparators(simple)
-		have = _npm_key(tuple(version), None)
+		alternatives.append(comps)
+	have = _npm_key(tuple(version), None)
+	for comps in alternatives:
 		ok = True
 		for op, bound, pre in comps:
 			want = _npm_key(bound, pre)

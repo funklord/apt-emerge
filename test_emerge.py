@@ -1453,6 +1453,12 @@ class TestNpmNamespace(unittest.TestCase):
 				got = "".join("1" if em.npm_range_holds(text, v) else "0"
 				              for v in versions)
 				self.assertEqual(got, want)
+		# node-semver refuses a range with any unreadable alternative,
+		# even where an earlier one would hold
+		for bad in ["<12.22.18 || ~10-rc.0", ">=v4 || <17-",
+		            "=14.16 || >=*.19.24 || <17-beta.1"]:
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				em.npm_range_holds(bad, (10, 0, 0))
 
 	@unittest.skipUnless(shutil.which("node") and
 	                     os.path.isdir("/usr/share/nodejs/semver"),
