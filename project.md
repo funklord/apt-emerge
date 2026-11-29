@@ -2489,6 +2489,14 @@ write surface ever needs testing.
      the suite keeps 34 as a table and re-asks Ruby where it is
      installed. Its first version took `1` from `2.7.0.preview1` as a
      fourth number; a pre-release bound sits just below its release.
+     Fuzzed against `Gem::Requirement` with 8000 generated requirements
+     (2026-11-29) it disagreed on 1776: it took versions RubyGems
+     refuses (`3c`, `2dev` -- a first segment is digits only), refused
+     ones it takes (`1.0-rc1`, a dash being `.pre.`), indexed an empty
+     list on `~> 2c`, and left a bad second clause unread when the
+     first had already failed. It now reads `Gem::Version`'s own
+     pattern and every clause before judging any, and agrees on all
+     8000.
      Whether a release has a program is known only from the `.gem`: its
      metadata is read (`gem_spec_fields()`, the top-level keys Psych
      writes, since stdlib Python has no YAML) and a library is refused.

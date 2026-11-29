@@ -2088,15 +2088,29 @@ def gem_requirement_holds(text, have):
 		n = max(len(a), len(b))
 		a, b = a + [0] * (n - len(a)), b + [0] * (n - len(b))
 		return (a > b) - (a < b)
+	# Gem::Version::VERSION_PATTERN: the first segment is digits; letters
+	# follow a dot or a dash. Every clause is read before any is judged,
+	# as Gem::Requirement.new does: measured against RubyGems itself
+	# (2026-11-29), `3c` was taken where RubyGems refuses it, `1.0-rc1`
+	# refused where it takes it, and a bad second clause went unread
+	# whenever the first already failed.
+	version = (r"[0-9]+(?:\.[0-9A-Za-z]+)*"
+	           r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+	clauses = []
 	for clause in (text or ">= 0").split(","):
-		m = re.fullmatch(r"\s*(>=|<=|!=|~>|=|>|<)?\s*([0-9][0-9A-Za-z.]*)\s*",
+		m = re.fullmatch(r"\s*(>=|<=|!=|~>|=|>|<)?\s*(" + version + r")\s*",
 		                 clause)
 		if not m:
 			raise ValueError(f"not a gem requirement: {text!r}")
+		clauses.append(m)
+	for m in clauses:
 		op = m[1] or "="
 		# the numeric segments; a pre-release bound (2.7.0.preview1) sits
-		# just below its release, so a release equal to it is above it
-		segments = m[2].replace("-", ".pre.").split(".")
+		# just below its release, so a release equal to it is above it.
+		# Split as Gem::Version does, digits from letters, a dash read as
+		# `.pre.`.
+		segments = re.findall(r"[0-9]+|[A-Za-z]+",
+		                      m[2].replace("-", ".pre."))
 		numeric = []
 		for x in segments:
 			if not x.isdigit():

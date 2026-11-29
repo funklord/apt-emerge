@@ -1657,6 +1657,10 @@ class TestGemNamespace(unittest.TestCase):
 		('~> 3.0',                     "0000000011111111110"),
 		('~> 3.1',                     "0000000000111111110"),
 		('~> 3.1.2',                   "0000000000011000000"),
+		# a dash is `.pre.`, and a pre-release bound is a pre-release
+		('> 3.1.0-rc1',                "0000000000111111111"),
+		('~> 3.1.a',                   "0000000000111111110"),
+		('< 2.7.0-preview.1',          "1111110000000000000"),
 		('< 2.3, >= 1.9.2',            "0110000000000000000"),
 		('< 2.5, >= 2.2',              "0001000000000000000"),
 		('< 2.7.dev, >= 2.3',          "0001110000000000000"),
@@ -1718,8 +1722,11 @@ class TestGemNamespace(unittest.TestCase):
 				got = "".join("1" if em.gem_requirement_holds(text, v) else "0"
 				              for v in versions)
 				self.assertEqual(got, want)
-		with self.assertRaises(ValueError):
-			em.gem_requirement_holds(">= banana", [3, 3, 8])
+		# refused as RubyGems refuses them: a first segment is digits only,
+		# and one bad clause spoils the requirement whatever comes first
+		for bad in [">= banana", "~> 2c", ">= 3dev", "< 1, ~> 3c"]:
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				em.gem_requirement_holds(bad, [3, 3, 8])
 
 	@unittest.skipUnless(shutil.which("ruby"), "ruby not installed")
 	def test_requirements_against_rubygems_itself(self):
