@@ -5605,7 +5605,7 @@ class AptBackend:
 				files, _ = pypi_debian_files(
 					meta, arch, extra_requires=self._pypi_requires,
 					from_pypi=from_pypi)
-			except (RuntimeError, ValueError, OSError,
+			except (RuntimeError, ValueError, LookupError, OSError,
 			        subprocess.TimeoutExpired) as e:
 				efail(e)
 				sys.exit(1)
