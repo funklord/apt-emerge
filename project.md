@@ -2080,6 +2080,16 @@ write surface ever needs testing.
      dpkg does the reverse; and the release keeps its trailing zeros, so
      `1.0rc1` sorts above `1` as it does in Debian's own Python packages —
      dropping them would leave a `(>= 1.0)` dependency unmet by `1`.
+     Its cost, measured 2026-11-29 rather than reasoned: the 515
+     versioned requirements of 49 popular projects, each asked of
+     every release of what it names, 55,116 checks against
+     `packaging`'s `SpecifierSet`, disagree on 90, and nearly all are
+     a pre-release of the bound's own release admitted -- `>=2` taking
+     platformdirs 2.0.0a1, `<1.0.0` taking a 1.0 pre-release.
+     `pypi_choose` takes a final release over any pre-release, so these
+     decide nothing unless no final release qualifies. Generated
+     versions heavy in zeros disagree far more (44 of 9,000 orderings),
+     which is what a rule tested only on such would wrongly suggest.
      `TestPep440ToDebian` holds 3,000 generated pairs to `packaging`'s
      order (the reference implementation) and a sample to dpkg; writing
      `~dev` for `~~dev` fails nine of them.
