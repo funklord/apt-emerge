@@ -1202,6 +1202,26 @@ def debian_relations_hold(version, relations):
 PYPI_INDEX = os.environ.get("EMERGE_PYPI_INDEX", "https://pypi.org/pypi")
 MAX_SDIST_BYTES = 256 * 1024 * 1024
 
+def registry_reader(registry):
+	"""A registry's JSON is somebody else's, and a mirror named in
+	EMERGE_*_INDEX may answer in any shape: a release list that is null,
+	a version that is a number. Read in the wrong shape it raised
+	AttributeError or TypeError, a traceback, where every caller shows a
+	LookupError as a refusal (malformed answers to each chooser,
+	2026-11-29). So a reader's shape error becomes that refusal, naming
+	the registry and what failed, rather than a crash."""
+	def wrap(reader):
+		@functools.wraps(reader)
+		def read(name, *args, **kwargs):
+			try:
+				return reader(name, *args, **kwargs)
+			except (AttributeError, TypeError, KeyError) as e:
+				raise LookupError(
+					f"{name}: {registry} answered in a shape this cannot"
+					f" read ({type(e).__name__}: {e})") from None
+		return read
+	return wrap
+
 def pypi_python_fits(spec, python):
 	"""Does Python `python` (a version string) meet a Requires-Python
 	specifier? One that does not parse is taken as met, as pip takes it:
@@ -1215,6 +1235,7 @@ def pypi_python_fits(spec, python):
 	except ValueError:
 		return True
 
+@registry_reader("the PyPI index")
 def pypi_choose(name, relations=(), index=None, python=None):
 	"""The release of a PyPI project to build: the newest whose sdist is
 	not yanked, whose version meets `relations` and whose Requires-Python
@@ -1309,6 +1330,7 @@ def fetch_source_tarball(url, sha256, filename, dest, suffix, marker, kind,
 		raise RuntimeError(f"{filename}: no {top}/{marker}; not {kind}")
 	return tree
 
+@registry_reader("the PyPI index")
 def pypi_release_requires(name, version, index=None):
 	"""A release's Requires-Dist as the index lists it, for planning.
 	The build reads PKG-INFO from the sdist itself and that is what the
@@ -1317,7 +1339,11 @@ def pypi_release_requires(name, version, index=None):
 	import json
 	url = f"{index or PYPI_INDEX}/{pypi_package_name(name)[5:]}/{version}/json"
 	info = json.loads(fetch(url, limit=MAX_INDEX_BYTES)).get("info") or {}
-	return info.get("requires_dist") or []
+	requires = info.get("requires_dist") or []
+	if not isinstance(requires, list) or not all(
+			isinstance(line, str) for line in requires):
+		raise TypeError(f"requires_dist is {requires!r}")
+	return list(requires)
 
 def pypi_closure(roots, installed_version, env=None, index=None,
                  relations_out=None):
@@ -1464,6 +1490,7 @@ def _rust_version_fits(needed, have):
 	got = [int(x) for x in re.findall(r"\d+", have.split(":")[-1])[:3]]
 	return got[:len(want)] >= want
 
+@registry_reader("crates.io")
 def cargo_choose(name, rustc=None, index=None):
 	"""The release of a crate to build: the newest that is not yanked,
 	not a pre-release, has a program to install, and whose rust-version
@@ -1761,6 +1788,7 @@ def npm_bin(manifest):
 		return {manifest.get("name", "").rpartition("/")[2]: b}
 	return dict(b) if isinstance(b, dict) else {}
 
+@registry_reader("the npm registry")
 def npm_choose(name, node=None, index=None):
 	"""The release of an npm package to build: the newest no newer than
 	the `latest` tag -- what `npm install` takes -- that is not a
@@ -2047,6 +2075,7 @@ def gem_requirement_holds(text, have):
 			return False
 	return True
 
+@registry_reader("RubyGems")
 def gem_choose(name, ruby=None, index=None):
 	"""The release of a gem to build: the newest that is not a
 	pre-release, is the source (`ruby` platform) build, and whose

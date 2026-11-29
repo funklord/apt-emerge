@@ -978,6 +978,46 @@ class TestPypiDebianFiles(unittest.TestCase):
 		self.assertEqual(left(), before)
 
 
+class TestRegistryShapes(unittest.TestCase):
+	"""A registry or a mirror answering in a shape nobody expected is
+	refused naming the registry, never a traceback."""
+
+	def test_an_unreadable_answer_is_a_refusal(self):
+		root = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, root)
+		readers = [
+			("the PyPI index", "a/json",
+			 lambda ix: em.pypi_choose("a", (), ix, "3.13.5"),
+			 [{"releases": None}, {"releases": {"1.0": ["s"]}}]),
+			("the PyPI index", "a/1.0/json",
+			 lambda ix: em.pypi_release_requires("a", "1.0", ix),
+			 [{"info": {"requires_dist": "x"}},
+			  {"info": {"requires_dist": [None]}}]),
+			("crates.io", "a", lambda ix: em.cargo_choose("a", "1.85.1", ix),
+			 [{"versions": [None]}, {"versions": "x"}]),
+			("the npm registry", "a",
+			 lambda ix: em.npm_choose("a", "20.19.2", ix),
+			 [{"versions": {"1.0.0": None}},
+			  {"versions": ["1.0.0"]}]),
+			("RubyGems", "api/v1/versions/a.json",
+			 lambda ix: em.gem_choose("a", "3.3.8", ix),
+			 [[None], ["x"]]),
+		]
+		n = 0
+		for registry, path, read, answers in readers:
+			for answer in answers:
+				n += 1
+				where = os.path.join(root, str(n))
+				os.makedirs(os.path.dirname(os.path.join(where, path)),
+				            exist_ok=True)
+				with open(os.path.join(where, path), "w") as f:
+					json.dump(answer, f)
+				with self.subTest(registry=registry, answer=answer):
+					with self.assertRaisesRegex(
+							LookupError, f"a: {registry} answered in a shape"):
+						read("file://" + where)
+
+
 class TestPypiFetch(unittest.TestCase):
 	"""Choosing a release from PyPI's JSON API and fetching its sdist,
     against a file:// index of the same layout."""

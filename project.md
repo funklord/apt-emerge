@@ -2337,6 +2337,16 @@ write surface ever needs testing.
        1.26.11)` and `pypi-certifi` and imports; `pypi-nltk` 3.10.4 on
        defusedxml, click, joblib, regex and tqdm, and its command runs.
      - A URL requirement and `===` are refused.
+     - ~~*A registry answering in an unexpected shape crashed.*~~
+       **Fixed 2026-11-29.** Fed malformed JSON (a null release list,
+       a version as a number, a list where a mapping goes), every
+       chooser -- PyPI's two readers, crates.io's, npm's and RubyGems'
+       -- raised AttributeError or TypeError, a traceback, where each
+       caller shows a LookupError as a refusal. A mirror named in
+       `EMERGE_*_INDEX` can answer in any shape. `registry_reader`
+       turns a reader's shape error into that refusal, naming the
+       registry and the error: 170 malformed answers, none escaping,
+       where about fifty had.
    - **Rust from crates.io: `cargo-<name>`** (holder, 2026-11-26, chosen
      as the second ecosystem because a crate's dependencies are compiled
      into it: no runtime closure to plan, no namespace of libraries to
