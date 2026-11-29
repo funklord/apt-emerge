@@ -2261,6 +2261,7 @@ _GEM_NATIVE_PACKAGES = {
 	"readline-ext": "libreadline-dev", "ruby-libvirt": "libvirt-dev",
 }
 
+@registry_reader("RubyGems")
 def gem_dependency_names(gem, index=None, limit=400):
 	"""Every gem name a gem's runtime dependencies reach, as the newest
 	release of each lists them: a name-level closure, enough to know
@@ -5390,7 +5391,7 @@ class AptBackend:
 			needs = gem_dependency_names(gem)
 			files = gem_debian_files(meta, gem, filename, summary,
 			                         needs=needs)
-		except (RuntimeError, ValueError, OSError) as e:
+		except (RuntimeError, ValueError, LookupError, OSError) as e:
 			efail(e)
 			sys.exit(1)
 		for path, text in files.items():

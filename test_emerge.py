@@ -1002,6 +1002,10 @@ class TestRegistryShapes(unittest.TestCase):
 			("RubyGems", "api/v1/versions/a.json",
 			 lambda ix: em.gem_choose("a", "3.3.8", ix),
 			 [[None], ["x"]]),
+			("RubyGems", "api/v1/gems/a.json",
+			 lambda ix: em.gem_dependency_names("a", ix),
+			 [{"dependencies": {"runtime": ["b"]}},
+			  {"dependencies": "x"}]),
 		]
 		n = 0
 		for registry, path, read, answers in readers:
