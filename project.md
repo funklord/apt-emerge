@@ -2346,7 +2346,13 @@ write surface ever needs testing.
        `EMERGE_*_INDEX` can answer in any shape. `registry_reader`
        turns a reader's shape error into that refusal, naming the
        registry and the error: 170 malformed answers, none escaping,
-       where about fifty had.
+       where about fifty had. The files inside a downloaded source are
+       the uploader's and failed the same way -- a Cargo.toml whose
+       `package` is a string, a package.json that is a list, a PKG-INFO
+       with no Version, 13 of 39 such inputs -- so `source_reader`
+       refuses those naming the file, and checks name, version, the
+       requirement lists, the backend and npm's `bin` as they leave
+       the reader, since several crashed later on a field passed on.
    - **Rust from crates.io: `cargo-<name>`** (holder, 2026-11-26, chosen
      as the second ecosystem because a crate's dependencies are compiled
      into it: no runtime closure to plan, no namespace of libraries to

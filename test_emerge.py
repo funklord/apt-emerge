@@ -1018,6 +1018,44 @@ class TestRegistryShapes(unittest.TestCase):
 						read("file://" + where)
 
 
+class TestSourceShapes(unittest.TestCase):
+	"""Metadata inside a downloaded source is the uploader's, and a shape
+	nobody expected is refused naming the file, never a traceback."""
+
+	def test_an_unreadable_manifest_is_a_refusal(self):
+		root = tempfile.mkdtemp()
+		self.addCleanup(shutil.rmtree, root)
+		pkg_info = "Metadata-Version: 2.1\nName: a\nVersion: 1.0\n"
+		cases = [
+			(em.pypi_sdist_metadata, "PKG-INFO",
+			 {"PKG-INFO": "Metadata-Version: 2.1\nName: a\n"}),
+			(em.pypi_sdist_metadata, "pyproject.toml",
+			 {"PKG-INFO": pkg_info, "pyproject.toml": 'build-system = "x"'}),
+			(em.pypi_sdist_metadata, "pyproject.toml",
+			 {"PKG-INFO": pkg_info,
+			  "pyproject.toml": "[build-system]\nrequires = [3]"}),
+			(em.cargo_crate_metadata, "Cargo.toml",
+			 {"Cargo.toml": 'package = "x"'}),
+			(em.cargo_crate_metadata, "Cargo.toml",
+			 {"Cargo.toml": '[package]\nname = "a"\nversion = 3'}),
+			(em.npm_package_metadata, "package.json",
+			 {"package.json": "[]"}),
+			(em.npm_package_metadata, "package.json",
+			 {"package.json": json.dumps({"name": "a", "version": "1.0.0",
+			                              "bin": {"a": 3}})}),
+		]
+		for n, (reader, named, files) in enumerate(cases):
+			tree = os.path.join(root, f"x-{n}")
+			os.makedirs(tree)
+			for path, text in files.items():
+				with open(os.path.join(tree, path), "w") as f:
+					f.write(text)
+			with self.subTest(reader=reader.__name__, files=files):
+				with self.assertRaisesRegex(ValueError,
+				                            f"x-{n}: its .*{named}"):
+					reader(tree)
+
+
 class TestPypiFetch(unittest.TestCase):
 	"""Choosing a release from PyPI's JSON API and fetching its sdist,
     against a file:// index of the same layout."""

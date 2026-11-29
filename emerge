@@ -778,6 +778,67 @@ _PYPI_BACKEND_FLOORS = {"hatchling": "hatchling>=1.26.0"}
 _PYPI_BUILD_PACKAGES = {"flit-core": "flit", "cython": "cython3",
                         "meson-python": "python3-mesonpy"}
 
+def registry_reader(registry):
+	"""A registry's JSON is somebody else's, and a mirror named in
+	EMERGE_*_INDEX may answer in any shape: a release list that is null,
+	a version that is a number. Read in the wrong shape it raised
+	AttributeError or TypeError, a traceback, where every caller shows a
+	LookupError as a refusal (malformed answers to each chooser,
+	2026-11-29). So a reader's shape error becomes that refusal, naming
+	the registry and what failed, rather than a crash."""
+	def wrap(reader):
+		@functools.wraps(reader)
+		def read(name, *args, **kwargs):
+			try:
+				return reader(name, *args, **kwargs)
+			except (AttributeError, TypeError, KeyError) as e:
+				raise LookupError(
+					f"{name}: {registry} answered in a shape this cannot"
+					f" read ({type(e).__name__}: {e})") from None
+		return read
+	return wrap
+
+def source_reader(what):
+	"""The same for the metadata inside a downloaded source, which is the
+	uploader's: a Cargo.toml whose `package` is a string, a package.json
+	that is a list, a PKG-INFO with no Version raised AttributeError or
+	TypeError, in the reader or later on the field it passed on, and
+	printed a traceback (2026-11-29). So a reader's shape error becomes a
+	ValueError naming the file, which every build shows as a refusal, and
+	the fields the rest relies on are checked as they leave it."""
+	def is_strings(value):
+		return isinstance(value, list) and all(isinstance(x, str)
+		                                       for x in value)
+	def wrap(reader):
+		@functools.wraps(reader)
+		def read(tree, *args, **kwargs):
+			where = os.path.basename(os.path.normpath(tree))
+			try:
+				meta = reader(tree, *args, **kwargs)
+			except (AttributeError, TypeError, KeyError) as e:
+				raise ValueError(f"{where}: its {what} is in a shape this"
+				                 f" cannot read ({type(e).__name__}: {e})"
+				                 ) from None
+			bad = [f for f in ("name", "version")
+			       if not isinstance(meta.get(f), str) or not meta[f].strip()]
+			bad += [f for f in ("requires_dist", "requires_build",
+			                    "backend_path")
+			        if meta.get(f) is not None and not is_strings(meta[f])]
+			if "backend" in meta and not isinstance(meta["backend"], str):
+				bad.append("backend")
+			if "bin" in meta and not all(
+					isinstance(k, str) and isinstance(v, str)
+					for k, v in meta["bin"].items()):
+				bad.append("bin")
+			if bad:
+				raise ValueError(f"{where}: its {what} gives "
+				                 + ", ".join(f"{f} as {meta.get(f)!r}"
+				                             for f in bad))
+			return meta
+		return read
+	return wrap
+
+@source_reader("PKG-INFO or pyproject.toml")
 def pypi_sdist_metadata(tree):
 	"""What an unpacked sdist says about itself: its PKG-INFO, and the
 	build requirements and backend from pyproject.toml. A Requires-Dist
@@ -1202,26 +1263,6 @@ def debian_relations_hold(version, relations):
 PYPI_INDEX = os.environ.get("EMERGE_PYPI_INDEX", "https://pypi.org/pypi")
 MAX_SDIST_BYTES = 256 * 1024 * 1024
 
-def registry_reader(registry):
-	"""A registry's JSON is somebody else's, and a mirror named in
-	EMERGE_*_INDEX may answer in any shape: a release list that is null,
-	a version that is a number. Read in the wrong shape it raised
-	AttributeError or TypeError, a traceback, where every caller shows a
-	LookupError as a refusal (malformed answers to each chooser,
-	2026-11-29). So a reader's shape error becomes that refusal, naming
-	the registry and what failed, rather than a crash."""
-	def wrap(reader):
-		@functools.wraps(reader)
-		def read(name, *args, **kwargs):
-			try:
-				return reader(name, *args, **kwargs)
-			except (AttributeError, TypeError, KeyError) as e:
-				raise LookupError(
-					f"{name}: {registry} answered in a shape this cannot"
-					f" read ({type(e).__name__}: {e})") from None
-		return read
-	return wrap
-
 def pypi_python_fits(spec, python):
 	"""Does Python `python` (a version string) meet a Requires-Python
 	specifier? One that does not parse is taken as met, as pip takes it:
@@ -1549,6 +1590,7 @@ _CARGO_SYS_PACKAGES = {
 	"yeslogic-fontconfig-sys": "libfontconfig-dev",
 }
 
+@source_reader("Cargo.toml")
 def cargo_crate_metadata(tree):
 	"""What an unpacked .crate says about itself, from the Cargo.toml
 	`cargo publish` normalised, and upstream's licence files."""
@@ -1843,6 +1885,7 @@ def npm_fetch_tarball(url, sha512, filename, dest):
 	                            algorithm="sha512", top="package",
 	                            keep=os.path.join(dest, filename))
 
+@source_reader("package.json")
 def npm_package_metadata(tree):
 	"""What an unpacked npm tarball says about itself, from package.json
 	and upstream's licence files."""
