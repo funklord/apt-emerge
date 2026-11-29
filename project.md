@@ -2590,6 +2590,14 @@ write surface ever needs testing.
     have been a much worse bug than the ones actually there.
 ---
 
+12. **Open (the holder's): the uncommitted "Signal from fmake" note.**
+    Another session wrote it at the end of this file on 2026-09-07 and
+    never committed it; sessions since have left it alone, as another
+    session's work. What it reports is fixed -- `README.md` installs
+    from `./build/deb/apt-emerge_*_all.deb`, where `make deb` puts the
+    package -- so the note is stale. Whether to delete it is the
+    holder's call; nothing waits on it.
+
 ## Backend parity is the main source of bugs
 
 The single most productive thing done so far was diffing the two backends'
