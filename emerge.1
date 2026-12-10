@@ -438,6 +438,13 @@ have no command-line equivalent here;
 .B --no-dep-upgrade
 is what holds installed versions down.
 .PP
+Another release the sources name, backports for one, is
+.BR cmake::trixie-backports ,
+Portage's way of naming a repository, or apt's
+.BR cmake/trixie-backports .
+What the package needs may come from that release too. Without it, a release
+that asks not to be used automatically is left alone, as apt leaves it.
+.PP
 A multiarch qualifier such as
 .B sl:i386
 is Debian's own syntax and is passed through, as is a path to a

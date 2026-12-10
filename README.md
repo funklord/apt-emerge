@@ -171,6 +171,7 @@ Ordinary operations map onto the Portage verbs you already know:
 | `emerge --depclean` | remove packages nothing depends on |
 | `emerge --depclean foo` | remove `foo`, but only if nothing installed needs it |
 | `emerge -n foo` | keep `foo`, already installed as a dependency, as one you asked for |
+| `emerge cmake::trixie-backports` | install from another release your sources name |
 | `emerge -uD --exclude 'linux-*' @world` | upgrade, leaving those alone this once |
 | `emerge --info` | the versions and settings to put in a bug report |
 | `emerge -s <regex>` | search |

@@ -2814,6 +2814,26 @@ A set's members on hold are left out of the request and reported: named on
 apt's command line, one with an update made apt refuse the whole of
 `emerge -u @world`, after a simulation that had accepted it.
 
+### A release can ask not to be used (2026-12-10)
+
+Backports and experimental say `NotAutomatic: yes`, and apt ranks them below
+everything else. The dpkg backend took the newest version in any index, so
+with backports in the sources it moved a box to backports (openvpn 2.7
+where apt chooses 2.6, against the real archive); the apt backend did the
+same under `--no-dep-upgrade`, `apt-cache show` listing versions and not
+their releases. `--sync` writes the release's rank and names as a first
+stanza of its tree file, which older code skips as nameless, and
+`pick_candidate()` follows apt: priority before version, what is installed
+counting as 100, never a downgrade. `/etc/apt/preferences` is still not read
+on the dpkg backend.
+
+**Another release is `pkg::release`**, Portage's repository syntax, or apt's
+`pkg/release` where the sources name that release, since `cat/pkg` is
+otherwise a category. What it needs may come from that release too.
+
+`--sync` drops the index of a source no longer listed; it used to be
+installed from for ever.
+
 ## A green check is not evidence until you know what it checked
 
 The parity lesson above came from diffing two implementations. This one came

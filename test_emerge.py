@@ -4681,6 +4681,95 @@ class TestBuildChangesAreShown(unittest.TestCase):
 		                 "noninteractive")
 
 
+class TestReleaseRanks(unittest.TestCase):
+	"""The dpkg backend took the newest version anywhere, so a box with
+    backports in its sources was moved to backports: openvpn 2.7 where apt
+    chooses 2.6 (measured against the real archive, 2026-12-10)."""
+
+	BPO = ("Suite: stable-backports\nCodename: trixie-backports\n"
+	       "NotAutomatic: yes\nButAutomaticUpgrades: yes\n")
+
+	def setUp(self):
+		self.mod = load()
+		self.mod.einfo = self.mod.ewarn = lambda m: None
+		root = _scratch()
+		self.mod.TREE_DIR = os.path.join(root, "tree")
+		os.makedirs(self.mod.TREE_DIR)
+		self.mod.STATUS = os.path.join(root, "status")
+		self.install()
+		self.tree("stable", "Suite: stable\nCodename: trixie\n",
+		          vpn="2.6", lib="1", tool="5")
+		self.tree("bpo", self.BPO, vpn="2.7", lib="2", extra="9",
+		          _vpn="Depends: lib (>= 2)\n")
+		self.tree("exp", "Suite: experimental\nNotAutomatic: yes\n",
+		          vpn="3.0")
+
+	def tree(self, name, release, **packages):
+		body = "\n".join(
+		    f"Package: {p}\nVersion: {v}\n" + packages.get("_" + p, "")
+		    for p, v in packages.items() if not p.startswith("_"))
+		with open(os.path.join(self.mod.TREE_DIR, name + "_Packages"),
+		          "wb") as f:
+			f.write(self.mod.release_header(release, name) + body.encode())
+
+	def install(self, **packages):
+		with open(self.mod.STATUS, "w") as f:
+			for p, v in packages.items():
+				f.write(f"Package: {p}\nStatus: install ok installed\n"
+				        f"Version: {v}\n\n")
+
+	def plan(self, *atoms, **kw):
+		be = self.mod.DpkgBackend(pretend=True)
+		return {m[0]: m[1] for m in be.resolve(list(atoms), **kw)}
+
+	def test_priority_beats_version(self):
+		self.assertEqual(self.plan("vpn"), {"vpn": "2.6"})
+		self.assertEqual(self.plan("vpn", no_dep_upgrade=True),
+		                 {"vpn": "2.6"})
+
+	def test_what_only_a_lower_release_has_comes_from_there(self):
+		self.assertEqual(self.plan("extra"), {"extra": "9"})
+
+	def test_what_came_from_backports_goes_on_coming(self):
+		self.install(vpn="2.6.9~bpo", lib="2")
+		self.assertEqual(self.plan("vpn", update=True), {"vpn": "2.7"})
+		with self.subTest("and stable wins again once it has caught up"):
+			self.tree("stable", "", vpn="2.8")
+			self.assertEqual(self.plan("vpn", update=True), {"vpn": "2.8"})
+
+	def test_a_release_named_brings_its_own_dependencies(self):
+		for atom in ("vpn/trixie-backports", "vpn/stable-backports"):
+			self.assertEqual(self.plan(atom), {"vpn": "2.7", "lib": "2"})
+		with self.assertRaisesRegex(RuntimeError, "the tree has 3.0, 2.7"):
+			self.plan("vpn/nosuch")
+
+	def test_portages_spelling_of_it(self):
+		for atom in ("vpn::bpo", "net-vpn/vpn::bpo"):
+			self.assertEqual(self.mod.translate_atom(atom), ("vpn/bpo", None))
+		self.mod.read_sources = lambda: [("http://x", "bpo", ["main"], None)]
+		self.assertEqual(self.mod.translate_atom("vpn/bpo"), ("vpn/bpo", None))
+		self.assertEqual(self.mod.translate_atom("net-vpn/vpn"),
+		                 ("vpn", None))
+
+	def test_apts_no_dep_upgrade_stops_at_the_candidate(self):
+		"""`apt-cache show` lists every version and not which release has
+        it, so the search began at the backport."""
+		answers = {
+		    ("policy",): " 100 /var/lib/dpkg/status\n 100 http://x bpo\n",
+		    ("policy", "vpn"): "vpn:\n  Installed: (none)\n  Candidate: 2.6\n",
+		    ("show", "vpn"): "Package: vpn\nVersion: 2.7\n\n"
+		                     "Package: vpn\nVersion: 2.6\n"}
+		self.mod.capture = lambda cmd, env=None: types.SimpleNamespace(
+		    stdout=answers[tuple(cmd[1:])], stderr="", returncode=0)
+		index = self.mod._AptIndex()
+		self.assertEqual([st["Version"] for st in index.all_versions("vpn")],
+		                 ["2.6"])
+		index = self.mod._AptIndex()
+		index.only("vpn", "2.7")
+		self.assertEqual([st["Version"] for st in index.all_versions("vpn")],
+		                 ["2.7"])
+
+
 class TestForeignPackages(unittest.TestCase):
 	"""apt says `Remv steam:i386` and apt-mark lists steam:i386, and plans
     said `steam`: so the refusal to remove what was selected never saw a

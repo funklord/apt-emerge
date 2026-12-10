@@ -50,7 +50,8 @@ Atoms are Debian package names. A Portage category is accepted and ignored
 (app-misc/sl means sl), since Debian has none. For an exact version use
 apt's spelling, sl=5.02-1+b1, rather than Portage's =sl-5.02-1+b1; version
 ranges have no command-line equivalent, and --no-dep-upgrade is what holds
-installed versions down. A path to a .deb installs that file, its dependencies
+installed versions down. Another release is cmake::trixie-backports; what
+it needs may come from there too. A path to a .deb installs that file, its dependencies
 coming from the repositories.
 
 Flags compose like Gentoo's:
@@ -2937,11 +2938,12 @@ class _DpkgIndex:
 	def __init__(self, backend):
 		self.b = backend
 	def all_versions(self, name):
-		v = self.b.versions.get(name)
-		if v is not None:
-			return v
+		"""Those of the candidate's release or a better one: an older
+		version that fits is wanted, a backport nobody asked for is not."""
 		st = self.b.pkgs.get(name)
-		return [st] if st else []
+		v = self.b.versions.get(name, [st] if st else [])
+		floor = st.get("_priority", 500) if st else 0
+		return [s for s in v if s.get("_priority", 500) >= floor]
 	def has(self, name):
 		return name in self.b.pkgs or name in self.b.versions
 	def provides_of(self, name):
@@ -4206,6 +4208,38 @@ def depclean_named(inst, names, ask=None):
 		for name, who in users.items():
 			kept[plain.pop(name)] = who
 
+def release_header(text, suite):
+	"""The stanza --sync puts first in a tree file: how apt would rank the
+    release it came from. `NotAutomatic: yes` is backports and experimental
+    saying they are to be asked for; ButAutomaticUpgrades, that what came
+    from them goes on being upgraded from them."""
+	fields = {}
+	for line in (text or "").splitlines():
+		key, colon, value = line.partition(":")
+		if colon and key in ("Suite", "Codename", "NotAutomatic",
+		                     "ButAutomaticUpgrades"):
+			fields[key] = value.strip()
+	priority = 500
+	if fields.get("NotAutomatic") == "yes":
+		priority = 100 if fields.get("ButAutomaticUpgrades") == "yes" else 1
+	names = {suite.strip("./"), fields.get("Suite", ""),
+	         fields.get("Codename", "")} - {""}
+	if priority == 500 and not names:
+		return b""                      # a directory of .debs: nothing to say
+	return (f"X-Emerge-Priority: {priority}\n"
+	        f"X-Emerge-Suites: {' '.join(sorted(names))}\n\n").encode()
+
+def pick_candidate(by_priority, installed):
+	"""apt's candidate among `{priority: newest stanza}`: the highest
+    priority decides and not the version, what is installed counts as 100,
+    and nothing is downgraded to."""
+	ranked = sorted(by_priority, reverse=True)
+	if installed:
+		for p in ranked:
+			if p >= 100 and vercmp(by_priority[p]["Version"], installed) >= 0:
+				return by_priority[p]
+	return by_priority[ranked[0]]
+
 class DpkgBackend:
 	name = "dpkg"
 	exclude, onlydeps = (), False      # the merge options, set by main()
@@ -4377,11 +4411,19 @@ class DpkgBackend:
 				# warning or a failure report does not land in the middle of
 				# it. Cached per (base, suite), so this costs one fetch.
 				try:
-					verifier.release(base, suite, signed_by)
+					release = verifier.release(base, suite, signed_by)
 				except RuntimeError as e:
 					verifier.close()
 					eblock(str(e))
 					sys.exit(1)
+				if release is None and not verifier.enabled and not flat:
+					# Nothing is being verified, and how the release asks
+					# to be ranked still matters as much as its index.
+					try:
+						release = fetch(f"{base}/dists/{suite}/Release")\
+						    .decode("utf-8", "replace")
+					except (OSError, ValueError):
+						pass
 				print(f"{ARROW} Fetching {BLUE(f'{base} {suite}/{comp}')} ...",
 				      end=" ", flush=True)
 				data = None
@@ -4440,11 +4482,20 @@ class DpkgBackend:
 						mark = f" [{GREEN('gpg ✓')}]" if this_signed else ""
 						print(GREEN("done") +
 						      f" ({len(data) / 2**20:,.1f} MiB){mark}")
-				write_atomic(self._tree_file(base, suite, comp), data)
+				write_atomic(self._tree_file(base, suite, comp),
+				             release_header(release, suite) + data)
 				ok += 1
 				if flat:
 					break
 		verifier.close()
+		# The index of a source somebody removed went on being installed from.
+		current = {self._tree_file(b, s, c) for b, s, comps, _ in sources
+		           for c in comps}
+		for fn in os.listdir(TREE_DIR):
+			path = os.path.join(TREE_DIR, fn)
+			if fn.endswith("_Packages") and path not in current:
+				os.unlink(path)
+				einfo(f"Dropped the index of a source no longer listed: {fn}")
 		print(f"\n{ARROW} Sync completed: {ok} indexes in {TREE_DIR}")
 		if verifier.enabled:
 			if signed == ok:
@@ -4464,32 +4515,36 @@ class DpkgBackend:
 			eerror("No package tree found. Run `emerge --sync` first.")
 			sys.exit(1)
 		allvers = {} if all_versions else None
-		if not self.pkgs:
+		if not self.pkgs or all_versions:
+			best = {}                  # name -> {priority: newest stanza}
 			for fn in os.listdir(TREE_DIR):
+				priority, suites = 500, ()
 				with open(os.path.join(TREE_DIR, fn), errors="replace") as f:
 					for st in parse_stanzas(f.read()):
+						if "X-Emerge-Priority" in st:
+							priority = int(st["X-Emerge-Priority"])
+							suites = st.get("X-Emerge-Suites", "").split()
+							continue
 						name = st.get("Package")
 						if not name or "Version" not in st:
 							continue
+						st["_priority"], st["_suites"] = priority, suites
 						if allvers is not None:
 							allvers.setdefault(name, []).append(st)
-						cur = self.pkgs.get(name)
-						if cur is None or vercmp(st["Version"],
-						                         cur["Version"]) > 0:
-							self.pkgs[name] = st
-			for name, st in self.pkgs.items():
-				for clauses in parse_depends(st.get("Provides", "")):
-					for (v, _, ver) in clauses:
-						self.provides.setdefault(v, []).append((name, ver))
-		elif all_versions:
-			# index already loaded newest-only; re-read just to collect
-			# every version (only reached when --no-dep-upgrade runs)
-			for fn in os.listdir(TREE_DIR):
-				with open(os.path.join(TREE_DIR, fn), errors="replace") as f:
-					for st in parse_stanzas(f.read()):
-						name = st.get("Package")
-						if name and "Version" in st:
-							allvers.setdefault(name, []).append(st)
+						mine = best.setdefault(name, {})
+						if priority not in mine or vercmp(
+						        st["Version"], mine[priority]["Version"]) > 0:
+							mine[priority] = st
+			if not self.pkgs:
+				inst = installed_state()
+				for name, by in best.items():
+					self.pkgs[name] = pick_candidate(
+					    by, inst.get(name, {}).get("Version"))
+				for name, st in self.pkgs.items():
+					for clauses in parse_depends(st.get("Provides", "")):
+						for (v, _, ver) in clauses:
+							self.provides.setdefault(v, []).append(
+							    (name, ver))
 
 		if all_versions:
 			# newest-first per package, for the downgrade search. Most
@@ -4610,7 +4665,7 @@ class DpkgBackend:
 	def resolve(self, targets, update=False, deep=False,
 	            no_dep_upgrade=False, allow=None):
 		debs = [t for t in targets if t.endswith(".deb")]
-		exact = [t for t in targets if "=" in t and t not in debs]
+		exact = [t for t in targets if atom_name(t) != t]
 		if len(debs) < len(targets) or (os.path.isdir(TREE_DIR)
 		                                and os.listdir(TREE_DIR)):
 			self._load_index(all_versions=no_dep_upgrade or bool(exact))
@@ -4622,21 +4677,26 @@ class DpkgBackend:
 		pins = {}
 		targets = [self._take_local_deb(t, pins) if t in debs else t
 		           for t in targets]
+		self._from = set()
 		for atom in exact:
-			# apt's spelling for one version; the tree holds only that one
-			# for the rest of this run
-			name, _, ver = atom.partition("=")
+			# one version, or one release: the tree holds only that one for
+			# the rest of this run
+			name = atom_name(atom)
+			sep, want = atom[len(name)], atom[len(name) + 1:]
 			have = self.versions.get(name, [])
-			match = [st for st in have if st["Version"] == ver]
+			match = [st for st in have if (st["Version"] == want if sep == "="
+			                               else want in st["_suites"])]
 			if not match:
 				raise RuntimeError(
 				    f'there are no packages to satisfy "{atom}"'
 				    + (f"; the tree has "
 				       f"{', '.join(st['Version'] for st in have)}"
 				       if have else ""))
+			if sep == "/":
+				self._from.add(want)
 			pins[name] = self.pkgs[name] = match[0]
 			self.versions[name] = match
-		targets = [t.partition("=")[0] for t in targets]
+		targets = [atom_name(t) for t in targets]
 
 		atoms, set_members = self.expand_sets(targets)
 		self._atoms = list(atoms)          # only these get world-file entries
@@ -4706,6 +4766,22 @@ class DpkgBackend:
 						return True
 			return False
 
+		def meets_dep(name, op, ver):
+			"""Whether the candidate for `name` will do, after looking for
+			one in a release named on the command line: what comes from
+			backports often needs something else from there."""
+			cand = candidate(name)
+			if cand and (op is None or meets(cand["Version"], op, ver)):
+				return True
+			if name in selected or name in pins:
+				return False
+			for st in self.versions.get(name, ()) if self._from else ():
+				if self._from.intersection(st.get("_suites", ())) and \
+				   meets(st["Version"], op, ver):
+					pins[name] = st
+					return True
+			return False
+
 		def select(name, why):
 			st = candidate(name)
 			if st is None:
@@ -4723,9 +4799,8 @@ class DpkgBackend:
 					if any(dep_satisfied(*a) for a in alts):
 						continue
 					for (dn, op, dv) in alts:
-						cand = candidate(dn)
-						if cand and (op is None
-						             or meets(cand["Version"], op, dv)):
+						cand = candidate(dn) if meets_dep(dn, op, dv) else None
+						if cand:
 							select(dn, name)
 							break
 						if op and dn in self.provides:
@@ -5113,13 +5188,30 @@ class _AptIndex:
 		self._cache = {}          # name -> [stanza,...] newest-first
 		self._provides = {}       # virtual -> [(provider, ver|None)]
 		self._known = {}          # name -> bool
+		self._ranked = None       # see _candidate_caps()
 
-	def _load(self, name):
+	def _candidate_caps(self):
+		"""Whether some release here ranks below the rest, as backports do.
+		Then the newest version is not what may be chosen, and each name
+		costs one more question; on most systems none has to be asked."""
+		if self._ranked is None:
+			r = capture(["apt-cache", "policy"], env=parse_env())
+			self._ranked = any(
+			    int(p) < 500 and not where.startswith("/var/lib/dpkg")
+			    for p, where in re.findall(r"^ *(-?\d+) (\S+)",
+			                               r.stdout, re.M))
+		return self._ranked
+
+	def _load(self, name, every=False):
 		if name in self._cache:
 			return self._cache[name]
 		r = capture(["apt-cache", "show", name])
 		stanzas = [st for st in parse_stanzas(r.stdout)
 		           if st.get("Package") == name and "Version" in st]
+		if len(stanzas) > 1 and not every and self._candidate_caps():
+			cap = AptBackend._candidate(name)
+			stanzas = [st for st in stanzas
+			           if not cap or vercmp(st["Version"], cap) <= 0]
 		seen, ordered = set(), []
 		for st in sorted(stanzas,
 		                 key=lambda s: functools.cmp_to_key(vercmp)
@@ -5135,7 +5227,8 @@ class _AptIndex:
 
 	def only(self, name, version):
 		"""Hold `name` to one version, for a `name=version` atom."""
-		match = [st for st in self._load(name) if st["Version"] == version]
+		match = [st for st in self._load(name, every=True)
+		         if st["Version"] == version]
 		if not match:
 			raise RuntimeError(f'there are no packages to satisfy '
 			                   f'"{name}={version}"')
@@ -5266,9 +5359,13 @@ class AptBackend:
 		iprov = DpkgBackend._inst_provides(inst)
 		index = _AptIndex()
 		for atom in atoms:
+			if "/" in atom and atom_name(atom) != atom:
+				raise RuntimeError(
+				    f"--no-dep-upgrade takes a version, not a release: "
+				    f"{atom_name(atom)}=<version>")
 			if "=" in atom:
 				index.only(*atom.split("=", 1))
-		atoms = [a.split("=")[0] for a in atoms]
+		atoms = [atom_name(a) for a in atoms]
 		worklist = atoms + members
 		plan, merges = ndu_search(index, inst, iprov, worklist, atoms,
 		                          update, allow)
@@ -5350,7 +5447,7 @@ class AptBackend:
 		atoms, members, had_world = self.expand_sets(targets)
 		if self.exclude:
 			atoms = [a for a in atoms
-			         if not excluded(a.split("=")[0], self.exclude)]
+			         if not excluded(atom_name(a), self.exclude)]
 			members = [m for m in members if not excluded(m, self.exclude)]
 		# A set does not name its members the way a person does, and one on
 		# hold that has an update made apt refuse the whole run -- after a
@@ -5378,8 +5475,8 @@ class AptBackend:
 			# no -u: re-merge like Gentoo (reinstall current versions too).
 			# Nothing is held here: --reinstall would reinstall what is held.
 			self._action = ["install", "--reinstall"] + atoms + members
-		if any("=" in a for a in atoms):
-			# An older version typed out is a downgrade asked for, which apt
+		if any(atom_name(a) != a for a in atoms):
+			# An older version or release typed out is a downgrade asked for, which apt
 			# otherwise refuses under -y; the plan marks it D.
 			self._action.insert(1, "--allow-downgrades")
 		stdout, raw = self._simulate()
@@ -5387,7 +5484,7 @@ class AptBackend:
 			# What apt would bring in for the targets, less the targets:
 			# asked for by name, so it is simulated again, and recorded by
 			# nobody, so --depclean takes it when its user never arrives.
-			named = {a.split("=")[0] for a in atoms} | set(members)
+			named = {atom_name(a) for a in atoms} | set(members)
 			self._atoms = []
 			self._action = ["install"] + [
 			    f"{n}={new}" for n, new, _ in raw
@@ -6350,7 +6447,7 @@ class AptBackend:
         apt marks every one of them manually installed, which is precisely
         what @selected is on this backend, so these are the names whose marks
         may need correcting afterwards."""
-		return [a.split("=")[0] for a in (self._action or [])[1:]
+		return [atom_name(a) for a in (self._action or [])[1:]
 		        if not a.startswith("-") and a not in self._kept_out]
 
 	def _apply_marks(self, before, oneshot, named=None):
@@ -6371,7 +6468,7 @@ class AptBackend:
         removing an entry that was in world before we started."""
 		# By name: `sl=5.02-1` compared whole never matched the `sl` apt was
 		# told about, so an exact version was marked auto and cleaned away.
-		typed = {a.split("=")[0] for a in getattr(self, "_atoms", [])}
+		typed = {atom_name(a) for a in getattr(self, "_atoms", [])}
 		atoms = [a for a in typed if a not in before]
 		keep = set() if oneshot else typed
 		names = self._named_packages() if named is None else list(named)
@@ -8265,6 +8362,21 @@ CATEGORY_RE = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*")
 VERSION_OP_RE = re.compile(r"^(>=|<=|!=|~|=|>|<)")
 
 
+def configured_releases():
+	"""The releases the sources name. No Portage category looks like one."""
+	try:
+		return {suite for _, suite, *_ in read_sources()}
+	except OSError:
+		return set()
+
+def atom_name(atom):
+	"""The package an atom names: `sl=5.02-1` and `cmake/trixie-backports`
+    are apt's spellings for one version and one release of it. A path to a
+    .deb is an atom of its own."""
+	if atom.endswith(".deb") or atom.startswith(("./", "../", "/")):
+		return atom
+	return re.split(r"[=/]", atom)[0]
+
 def translate_atom(atom):
 	"""A Portage atom in Debian's vocabulary, or a complaint that fits.
 
@@ -8291,6 +8403,17 @@ def translate_atom(atom):
 		    "    Ranges (>=, <=) have no command-line equivalent here.",
 		    "    --no-dep-upgrade is the tool for holding versions down.",
 		]
+
+	if "::" in atom:
+		# Portage's repository: cmake::trixie-backports, which apt writes
+		# cmake/trixie-backports and resolves with that release's packages
+		name, _, release = atom.partition("::")
+		name = name.rpartition("/")[2]
+		if name and re.fullmatch(r"[\w.+-]+", release):
+			return f"{name}/{release}", None
+
+	if "/" in atom and atom.partition("/")[2] in configured_releases():
+		return atom, None               # apt's own spelling, not a category
 
 	if "/" in atom:
 		category, _, rest = atom.partition("/")
@@ -8890,7 +9013,8 @@ def main(argv):
 		inst = installed_state()
 		have, missing = [], []
 		for p in pkgs:
-			name, _, ver = p.partition("=")
+			name = atom_name(p)
+			ver = p[len(name) + 1:]
 			name = be.identify(name, inst)
 			if name and ver in ("", inst[bare(name)]["Version"]):
 				have.append(name); continue
