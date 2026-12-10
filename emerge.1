@@ -183,7 +183,10 @@ removes them again. The built version is suffixed
 .B +local1
 so that
 .B @world
-upgrades will not silently clobber it.
+upgrades will not silently clobber it; when the source it was built from gets
+a newer version, a stable or security update included,
+.B -u
+on a set builds it again.
 .B DEB_BUILD_OPTIONS
 is honoured and shown as USE flags. Requires deb-src entries and the apt
 backend.

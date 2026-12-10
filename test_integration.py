@@ -2122,6 +2122,30 @@ binary: binary-indep
 	@unittest.skipUnless(HAVE_LOCAL_DEB_INSTALL,
 	                     "apt cannot resolve a local .deb against this "
 	                     "host's package state")
+	@unittest.skipUnless(HAVE_LOCAL_DEB_INSTALL,
+	                     "apt cannot resolve a local .deb against this "
+	                     "host's package state")
+	def test_a_stable_update_rebuilds_the_local_build(self):
+		"""1.0+local1 outranks 1.0+deb13u1, so apt never offers the update:
+        a package built with -b stayed on the vulnerable source."""
+		self.publish_source("1.0")
+		be = self.m.AptBackend()
+		be.resolve_source([self.SRC], self.opts())
+		be.build(self.opts())
+		self.assertEqual(be.resolve_source_upgrades({}), [])
+		self.publish_source("1.0+deb13u1")
+		be = self.m.AptBackend()
+		be._atoms = []
+		rows = be.resolve_source_upgrades({})
+		self.assertEqual([r[:3] for r in rows],
+		                 [(self.SRC, "1.0+deb13u1+local1", "1.0+local1")])
+		be.build(self.opts())
+		self.assertEqual(self.installed()[self.SRC], "1.0+deb13u1+local1")
+		self.assertEqual(be.resolve_source_upgrades({}), [])
+
+	@unittest.skipUnless(HAVE_LOCAL_DEB_INSTALL,
+	                     "apt cannot resolve a local .deb against this "
+	                     "host's package state")
 	def test_a_rebuild_replaces_the_previous_work_tree(self):
 		"""build() rmtree's the work directory first, so a second run cannot
 		pick up a stale source tree."""

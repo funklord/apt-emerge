@@ -327,6 +327,17 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
   `dpkg --configure -a`, then on apt `install --fix-broken` as an ordinary
   merge: same plan, same consent to removals. Failures name it
   (`resume_hint()`) when `unfinished_packages()` finds anything.
+- **A `-b` build follows the archive's source** (2026-12-10). `+local1` was
+  chosen so `@world` would not replace a local build, and it also outranks
+  `+deb13u1`: such a package never got a security update and nothing said so.
+  `-u` on a set rebuilds it when the source moves
+  (`resolve_source_upgrades()`), installing what dpkg calls a downgrade. A
+  suffix sorting just above the source version (`+~local1`) was rejected: it
+  sorts below a binNMU's `+b1` too, so the next `@world` would replace it.
+  Where the archive's own version outranks the build, apt replaces it and the
+  run says how to build it again.
+- A path to a `.deb` installs on the dpkg backend too, its dependencies from
+  the tree, and without a tree when the file needs none.
 - `-b`/`--buildpkg`, `-B`/`--buildpkgonly` (apt only).
 - `--dispatch-conf` / `--etc-update` (config merging).
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).

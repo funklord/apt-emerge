@@ -4592,6 +4592,28 @@ class TestABuildThatFails(unittest.TestCase):
 			self.be.fetch_sources()
 		self.assertEqual(cm.exception.code, 1)
 
+	def test_local_builds_are_compared_with_the_archives_source(self):
+		said = []
+		self.mod.ewarn = self.mod.einfo = said.append
+
+		class R:
+			returncode, stderr = 0, ""
+			stdout = ("plain\t1-1\tii \n"
+			          "current\t1-1+local1\tii \n"
+			          "moved\t1-1+local1\tii \n"
+			          "gone\t1-1+local1\trc \n"
+			          "taken\t1-1+local1\tii \n"
+			          "nosource\t1-1+local1\tii \n")
+		self.mod.capture = lambda cmd, env=None: R
+		self.be._installed_version = lambda p: "1-1+local1"
+		self.be._src_version = {"current": "1-1",
+		                        "moved": "1-1+deb13u1"}.get
+		rows = self.be.resolve_source_upgrades({"taken": "1-2"})
+		self.assertEqual([r[:2] for r in rows],
+		                 [("moved", "1-1+deb13u1+local1")])
+		self.assertTrue(any("emerge -b taken" in s for s in said), said)
+		self.assertTrue(any("nosource" in s for s in said), said)
+
 	def test_an_upgrade_under_fetchonly_builds_nothing(self):
 		class Be:
 			name, onlydeps = "apt", False
@@ -6814,7 +6836,7 @@ class TestPortageSpellings(unittest.TestCase):
 				return []
 		self.be = Backend()
 		self.mod.pick_backend = lambda flag, pretend=False: self.be
-		self.mod._pypi_upgrades = lambda be, pkgs, opts: []
+		self.mod._pypi_upgrades = lambda be, pkgs, opts, moving: []
 
 	def resolved(self, *argv):
 		with contextlib.redirect_stdout(io.StringIO()):

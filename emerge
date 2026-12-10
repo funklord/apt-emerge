@@ -4240,10 +4240,6 @@ class DpkgBackend:
 			if r.returncode != 0:
 				ewarn(f"skipping unreadable {fn}")
 				continue
-			h = hashlib.sha256()
-			with open(path, "rb") as f:
-				for chunk in iter(lambda: f.read(1 << 20), b""):
-					h.update(chunk)
 			fields = r.stdout.rstrip("\n")
 			fields += (f"\nFilename: {fn}"
 			           f"\nSize: {os.path.getsize(path)}"
@@ -4531,8 +4527,13 @@ class DpkgBackend:
 
 	def resolve(self, targets, update=False, deep=False,
 	            no_dep_upgrade=False, allow=None):
-		exact = [t for t in targets if "=" in t]
-		self._load_index(all_versions=no_dep_upgrade or bool(exact))
+		debs = [t for t in targets if t.endswith(".deb")]
+		exact = [t for t in targets if "=" in t and t not in debs]
+		if len(debs) < len(targets) or (os.path.isdir(TREE_DIR)
+		                                and os.listdir(TREE_DIR)):
+			self._load_index(all_versions=no_dep_upgrade or bool(exact))
+		# else: files alone, on a box that has never synced
+		self.versions = self.versions or {}
 		inst = installed_state()
 		self._warn_multiarch()
 		iprov = self._inst_provides(inst)
@@ -5768,7 +5769,12 @@ class AptBackend:
 		if target is None:
 			efail(f"no .deb named {atom} among the products")
 			sys.exit(1)
-		self._apt_change(["install", os.path.join(BINPKGS, target)], opts,
+		# 5.02-1+deb13u1+local1 sorts below the 5.02-1+local1 it updates
+		have = self._installed_version(atom)
+		lower = have and vercmp(newver, have) < 0
+		self._apt_change(["install"]
+		                 + (["--allow-downgrades"] if lower else [])
+		                 + [os.path.join(BINPKGS, target)], opts,
 		                 f"install failed for {atom}")
 		print(f"{ARROW} Installing ({i} of {total}) {BGREEN(pv)}")
 		print(f"{ARROW} Completed ({i} of {total}) {BGREEN(pv)}")
@@ -6034,6 +6040,41 @@ class AptBackend:
 			    and not parts[0].endswith("-dbgsym")):
 				out.append((parts[0], parts[1]))
 		return out
+
+	def resolve_source_upgrades(self, moving):
+		"""Plan a rebuild of what -b built here and the archive has newer
+		source for. `+local1` keeps a build from being replaced, and sorts
+		above `+deb13u1` as well, so apt never offers such a package the
+		security update. `moving` is what apt upgrades by itself."""
+		r = capture(["dpkg-query", "-W", "-f=${Package}\t${Version}\t"
+		             "${db:Status-Abbrev}\n"])
+		self._src_plan = []
+		unknown = []
+		for line in r.stdout.splitlines():
+			parts = line.split("\t")
+			m = len(parts) == 3 and re.fullmatch(r"(.+)\+local\d+", parts[1])
+			if (not m or not parts[2].startswith("ii")
+			    or parts[0].endswith("-dbgsym")
+			    or excluded(parts[0], self.exclude)):
+				continue
+			package, base = parts[0], m[1]
+			if package in moving:
+				ewarn(f"{package}: the archive's {moving[package]} replaces "
+				      f"your own build; `emerge -b {package}` builds it again.")
+				continue
+			source = self._src_version(package)
+			if source is None:
+				unknown.append(package)
+			elif vercmp(source, base) > 0:
+				einfo(f"{package}: the archive's source went from {base} to "
+				      f"{source}; building yours again.")
+				self._src_plan.append((package, source, source + "+local1"))
+		if unknown:
+			ewarn(f"built here with -b, and no deb-src entry says whether "
+			      f"there is a newer source: {', '.join(unknown)}")
+		use = self._build_use()
+		return [(p, new, self._installed_version(p), 0, "ebuild", use)
+		        for p, _, new in self._src_plan]
 
 	def resolve_cargo_upgrades(self):
 		"""Plan newer buildable releases of the installed cargo- packages,
@@ -8819,7 +8860,7 @@ def main(argv):
 	calc_deps_done()
 	_finish_merge(be, merges, pkgs, opts)
 
-def _pypi_upgrades(be, pkgs, opts):
+def _pypi_upgrades(be, pkgs, opts, moving=()):
 	"""-u on a set also moves the pypi- packages built from PyPI, which apt
 	cannot see newer releases of (project.md, item 9). An index that cannot
 	be reached costs a warning, never the archive's own upgrade."""
@@ -8846,10 +8887,11 @@ def _pypi_upgrades(be, pkgs, opts):
 		out += be.resolve_gem_upgrades()
 	except (RuntimeError, LookupError, ValueError, OSError) as e:
 		ewarn(f"gem- packages not checked for upgrades: {e}")
-	return out
+	# Last: the planners above start from an empty _src_plan.
+	return out + be.resolve_source_upgrades(dict(moving))
 
 def _finish_merge(be, merges, pkgs, opts):
-	pypi = _pypi_upgrades(be, pkgs, opts)
+	pypi = _pypi_upgrades(be, pkgs, opts, {m[0]: m[1] for m in merges})
 	merges = list(merges) + pypi
 	removals = getattr(be, "removals", [])
 	if not merges and not removals:
