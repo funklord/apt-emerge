@@ -2547,7 +2547,7 @@ def _wall_from_merges(merges, allow, why=None):
 	why = why or {}
 	ups = sorted({n for n, nv, old, *_ in merges
 	              if old is not None and vercmp(nv, old) > 0
-	              and n not in allow})
+	              and not {n, bare(n)} & allow})
 	if not ups:
 		return
 	movers = []
@@ -3160,6 +3160,8 @@ def is_session_critical(name):
     So the static recogniser sits underneath it whenever a session exists.
     With no session running there is nothing to disturb and nothing is
     critical -- unless we could not tell, where we stay conservative."""
+	if ":" in name:
+		return False                         # the session is native code
 	live = compute_session_critical_packages()
 	if name in live:
 		return True
@@ -3277,7 +3279,9 @@ def merge_tree(merges, stanzas):
 		for field in ("Pre-Depends", "Depends", "Recommends"):
 			for alts in parse_depends(stanzas.get(name, {}).get(field, "")):
 				for dn, _, _ in alts:
-					found += [n for n in ([dn] if dn in rows
+					same = dn + name[len(bare(name)):]    # its own arch first
+					found += [n for n in ([same] if same in rows
+					                      else [dn] if dn in rows
 					                      else givers.get(dn, []))
 					          if n != name and n not in found]
 		children[name] = found
@@ -3514,6 +3518,37 @@ def installed_state():
 	MULTIARCH_INSTANCES.update(
 	    {n: sorted(set(a)) for n, a in arches.items() if len(set(a)) > 1})
 	return inst
+
+NATIVE = None                     # native_arch(), asked once by arch_name()
+
+def arch_name(name, arch):
+	"""A package as apt names it on a multiarch system: bare for the native
+    architecture, `steam:i386` for another. apt-mark lists @selected that
+    way, so dropping the arch from a plan made every foreign package look
+    unselected, and made two rows for libc6 one."""
+	global NATIVE
+	if NATIVE is None:
+		NATIVE = native_arch("all")
+	arch = (arch or "").lstrip(":")
+	return name if arch in ("", "all", NATIVE) else f"{name}:{arch}"
+
+def bare(name):
+	"""The name without its architecture, which is how dpkg's status file
+    and this program's view of it are keyed."""
+	return name.partition(":")[0]
+
+def installed_as(atom, inst):
+	"""What apt calls the installed package an atom means, or None. `steam`
+    is steam:i386 where that is the only one here."""
+	name, _, arch = atom.partition(":")
+	if name not in inst:
+		return None
+	here = {arch_name(name, a): a for a in MULTIARCH_INSTANCES.get(name)
+	        or [inst[name].get("Architecture", "all")]}
+	if arch:
+		wanted = arch_name(name, arch)
+		return wanted if wanted in here else None
+	return name if name in here else sorted(here)[0]
 
 def is_protected(st):
 	return (st.get("Essential", "no") == "yes"
@@ -4028,7 +4063,8 @@ class Verifier:
 
 def excluded(name, patterns):
 	"""Whether --exclude names this package, literally or with a wildcard."""
-	return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+	return any(fnmatch.fnmatchcase(n, p) for p in patterns
+	           for n in (name, bare(name)))
 
 def refuse_excluded(patterns, merges, removals=()):
 	"""Raise where a finished plan moves what --exclude named. Checked on the
@@ -4144,20 +4180,31 @@ def needed_by(inst, victims):
 						users[v].append(name)
 	return users
 
-def depclean_named(inst, names):
+def depclean_named(inst, names, ask=None):
 	"""Which of the installed `names` may go, Portage's `--depclean foo`:
     those nothing staying needs. Returns `(removable, kept)`, with `kept`
-    mapping each refused name to what needs it."""
+    mapping each refused name to what needs it.
+
+    `inst` knows names without architectures, so it cannot say who needs
+    which of libc6 and libc6:i386. For a name installed twice `ask(name)`
+    does: what the backend would have to remove along with that one."""
 	kept = {n: ["the base system (Essential or required)"]
-	        for n in names if is_protected(inst[n])}
-	removable = {n for n in names if n not in kept}
+	        for n in names if is_protected(inst[bare(n)])}
+	twins = [n for n in names if ask and n not in kept
+	         and bare(n) in MULTIARCH_INSTANCES]
+	for n in twins:
+		users = [u for u in ask(n) if u not in names]
+		if users:
+			kept[n] = users
+	plain = {bare(n): n for n in names if n not in kept and n not in twins}
 	while True:
 		# One that stays can need another that was going, so go round again.
-		users = needed_by(inst, removable)
+		users = needed_by(inst, set(plain))
 		if not users:
-			return [n for n in names if n in removable], kept
-		kept.update(users)
-		removable -= set(users)
+			going = set(plain.values()) | (set(twins) - set(kept))
+			return [n for n in names if n in going], kept
+		for name, who in users.items():
+			kept[plain.pop(name)] = who
 
 class DpkgBackend:
 	name = "dpkg"
@@ -5130,13 +5177,13 @@ class _AptIndex:
 
 def apt_removals(simulation, version_of):
 	"""[(name, version)] for the packages an `apt-get -s` run would remove.
-    The name stops at a colon: under multiarch apt writes `foo:amd64`."""
+    apt writes `foo:i386`, and `foo:amd64` at times; arch_name() has why."""
 	out = []
 	for line in simulation.splitlines():
-		m = re.match(r"^Remv ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])?", line)
+		m = re.match(r"^Remv ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])?", line)
 		if m:
-			out.append((m.group(1),
-			            m.group(2) or version_of(m.group(1)) or "?"))
+			name = arch_name(m[1], m[2])
+			out.append((name, m[3] or version_of(name) or "?"))
 	return out
 
 class AptBackend:
@@ -5183,7 +5230,7 @@ class AptBackend:
 		for i in range(0, len(names), 200):
 			r = capture(["apt-cache", "show"] + names[i:i + 200])
 			for st in parse_stanzas(r.stdout):
-				p = st.get("Package")
+				p = arch_name(st.get("Package", ""), st.get("Architecture"))
 				if p and "Size" in st and p not in sizes:
 					sizes[p] = int(st["Size"])
 		return sizes
@@ -5242,7 +5289,8 @@ class AptBackend:
 			r = capture(["apt-cache", "show"] + want[i:i + 200])
 			for st in parse_stanzas(r.stdout):
 				if "Package" in st:
-					out.setdefault(st["Package"], st)
+					out.setdefault(arch_name(st["Package"],
+					                         st.get("Architecture")), st)
 		return out
 
 	def resolve_repair(self):
@@ -5252,7 +5300,7 @@ class AptBackend:
 		stdout, raw = self._simulate()
 		self.removals = apt_removals(stdout, self._installed_version)
 		self._merges = [(n, new, old, 0, "ebuild", "")
-		                for n, _, new, old in raw]
+		                for n, new, old in raw]
 		return self._merges
 
 	def _hold_excluded(self):
@@ -5277,8 +5325,8 @@ class AptBackend:
 		return held + self._kept_out
 
 	def _simulate(self):
-		"""apt's own plan for self._action: `(stdout, [(name, arch, new,
-		old)])`, the arch as `:i386` or empty."""
+		"""apt's own plan for self._action: `(stdout, [(name, new, old)])`,
+		named as arch_name() does."""
 		r = capture(["apt-get", "-s",
 		             "-o", "APT::Get::Show-User-Simulation-Note=0"]
 		            + self._action, env=parse_env())
@@ -5291,10 +5339,10 @@ class AptBackend:
 			m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ",
 			             line)
 			if m:
-				name, arch, old, new = m.groups()
+				name, old, new = arch_name(m[1], m[2]), m[3], m[4]
 				if old is None:
 					old = self._installed_version(name)
-				raw.append((name, arch or "", new, old))
+				raw.append((name, new, old))
 		return r.stdout, raw
 
 	def resolve(self, targets, update=False, deep=False,
@@ -5342,8 +5390,8 @@ class AptBackend:
 			named = {a.split("=")[0] for a in atoms} | set(members)
 			self._atoms = []
 			self._action = ["install"] + [
-			    f"{n}{arch}={new}" for n, arch, new, _ in raw
-			    if n not in named]
+			    f"{n}={new}" for n, new, _ in raw
+			    if n not in named and bare(n) not in named]
 			if len(self._action) == 1:
 				self.removals = []
 				return []
@@ -5356,7 +5404,7 @@ class AptBackend:
 		self.removals = apt_removals(stdout, self._installed_version)
 		sizes = self._sizes([n for n, *_ in raw])
 		merges = [(n, new, old, sizes.get(n, 0), "ebuild", "")
-		          for n, _, new, old in raw]
+		          for n, new, old in raw]
 		if self.exclude:
 			refuse_excluded(self.exclude, merges, self.removals)
 		if no_dep_upgrade:
@@ -5391,9 +5439,9 @@ class AptBackend:
 		    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 		    env=parse_env(**NONINTERACTIVE))
 		def translate(line):
-			m = re.match(r"^(Unpacking|Setting up) ([^\s:]+)(?::\S+)? ", line)
+			m = re.match(r"^(Unpacking|Setting up) ([^\s:]+)(:\S+)? ", line)
 			if m:
-				verb, pkg = m.groups()
+				verb, pkg = m[1], arch_name(m[2], m[3])
 				i = order.get(pkg)
 				if not i:
 					return False
@@ -5434,13 +5482,14 @@ class AptBackend:
 		inst = installed_state()
 		names = []
 		for t in targets:
-			if t not in inst:
+			name = installed_as(t, inst)
+			if name is None:
 				ewarn(f"{t} is not installed; skipping.")
 				continue
-			if is_protected(inst[t]):
+			if is_protected(inst[bare(name)]):
 				eerror(f"{t} is Essential/required; refusing to unmerge.")
 				sys.exit(1)
-			names.append(t)
+			names.append(name)
 		if not names:
 			return []
 		# Ask apt what removing these actually costs. `apt-get remove` takes
@@ -5504,11 +5553,11 @@ class AptBackend:
 		seen = [0]
 
 		def translate(line):
-			m = re.match(r"^Removing ([^\s:]+)(?::\S+)? \(([^)]+)\)", line)
+			m = re.match(r"^Removing ([^\s:]+)(:\S+)? \(([^)]+)\)", line)
 			if m:
 				seen[0] += 1
 				print(f"{ARROW} Unmerging ({seen[0]} of {total}) "
-				      f"{RED(m.group(1) + '-' + m.group(2))}...")
+				      f"{RED(arch_name(m[1], m[2]) + "-" + m[3])}...")
 				return True
 			return False
 
@@ -5633,10 +5682,11 @@ class AptBackend:
 			                                  self._installed_version)
 			    if gone not in self.removals]
 			for line in r.stdout.splitlines():
-				m = re.match(r"^Inst ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])? \((\S+) ", line)
-				if m and m.group(1) not in seen:
-					seen.add(m.group(1))
-					merges.append((m.group(1), m.group(3), m.group(2),
+				m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ", line)
+				dep = m and arch_name(m[1], m[2])
+				if m and dep not in seen:
+					seen.add(dep)
+					merges.append((dep, m[4], m[3],
 					               0, "binary", ""))
 		sizes = self._sizes(sorted(seen))
 		return [(n, nv, ov, sizes.get(n, 0) if k == "binary" else 0, k, u)
@@ -6343,6 +6393,13 @@ class AptBackend:
 			print(f"{ARROW} Not recording targets in \"world\" "
 			      f"favorites file (--oneshot)")
 
+	@staticmethod
+	def _among(name, manual):
+		"""`steam` as apt-mark lists it, steam:i386 where that is the one."""
+		if name in manual or ":" in name:
+			return arch_name(*name.split(":", 1)) if ":" in name else name
+		return next((m for m in sorted(manual) if bare(m) == name), name)
+
 	def select(self, names, pretend):
 		"""Mark installed names manual, which is @selected here: --noreplace
 		on a package already here."""
@@ -6368,6 +6425,7 @@ class AptBackend:
         Hard rule 3 is untouched: a set membership is recorded, never a
         version, so nothing here can pin anything."""
 		manual = self._manual_set()
+		names = [self._among(n, manual) for n in names]
 		drop = [n for n in names if n in manual]
 		# See the dpkg backend's copy: the permission check comes before the
 		# announcement, or a non-root run claims to have done the work.
@@ -8423,7 +8481,8 @@ def unfinished_packages():
 	for st in stanzas:
 		state = (st.get("Status", "").split() or ["not-installed"])[-1]
 		if state not in ("installed", "not-installed", "config-files"):
-			out.append((st["Package"], st.get("Version", "?"), state))
+			out.append((arch_name(st["Package"], st.get("Architecture")),
+			            st.get("Version", "?"), state))
 	return sorted(out)
 
 def resume_hint():
@@ -8476,7 +8535,7 @@ def resume(be, opts):
 		sys.exit(1)
 	print(f"{ARROW} {len(pending)} package(s) finished.")
 	conf = load_conf()
-	archive_settled(conf, [n for n, *_ in pending])
+	archive_settled(conf, [bare(n) for n, *_ in pending])
 	pending_notice(conf)
 
 def backend_name(forced):
@@ -8750,11 +8809,12 @@ def main(argv):
 			# Named, it is the safe -C: these packages and no others. They
 			# used to be ignored, so `--depclean foo` cleaned the system.
 			inst = installed_state()
-			here = [p for p in dict.fromkeys(pkgs) if p in inst]
-			names, kept = depclean_named(inst, here)
+			here = list(dict.fromkeys(n for n in (
+			    be.identify(p, inst) for p in pkgs) if n))
+			names, kept = depclean_named(inst, here, be.takes_along)
 			calc_deps_done()
 			for p in pkgs:
-				if p not in inst:
+				if not be.identify(p, inst):
 					ewarn(f"{p} is not installed; skipping.")
 			if not here:
 				sys.exit(1)
@@ -8766,12 +8826,14 @@ def main(argv):
 				# what is kept keeps what it needs, so this is the named
 				# form over the rest of the list
 				names, _ = depclean_named(installed_state(), [
-				    n for n, _ in removals if not excluded(n, be.exclude)])
+				    n for n, _ in removals if not excluded(n, be.exclude)],
+				    be.takes_along)
 				removals = [r for r in removals if r[0] in names]
 				be._depclean = False
 		for name, users in kept.items():
 			if opts["verbose"]:
-				print(f"\n  {BGREEN(name + '-' + inst[name]['Version'])} "
+				version = inst[bare(name)]["Version"]
+				print(f"\n  {BGREEN(name + '-' + version)} "
 				      f"pulled in by:")
 				for user in sorted(users):
 					print(f"    {user}")
@@ -8813,7 +8875,8 @@ def main(argv):
 		removals = be.unmerge_candidates(pkgs, opts)
 		if not removals:
 			sys.exit(1)
-		print_unmerge_list(removals, pkgs)
+		inst = installed_state()
+		print_unmerge_list(removals, [be.identify(p, inst) for p in pkgs])
 		if opts["pretend"]:
 			return
 		if opts["ask"] and not ask_continue("unmerge"):
@@ -8825,13 +8888,15 @@ def main(argv):
 		# @selected, which is how Portage documents adding to the world
 		# file without a rebuild. Every member of a set here is installed.
 		inst = installed_state()
-		have = []
+		have, missing = [], []
 		for p in pkgs:
 			name, _, ver = p.partition("=")
-			if name in inst and ver in ("", inst[name]["Version"]):
-				have.append(name)
-		pkgs = [p for p in pkgs
-		        if p.partition("=")[0] not in have and not p.startswith("@")]
+			name = be.identify(name, inst)
+			if name and ver in ("", inst[bare(name)]["Version"]):
+				have.append(name); continue
+			if not p.startswith("@"):
+				missing.append(p)
+		pkgs = missing
 		if have and not (opts["oneshot"] or opts["fetchonly"]
 		                 or be.onlydeps):
 			be.select(have, opts["pretend"])

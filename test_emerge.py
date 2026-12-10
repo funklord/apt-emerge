@@ -140,6 +140,9 @@ def load():
 	# dpkg-query fork, and makes session annotations deterministic.
 	mod._session_critical_cache = set()
 	mod._session_blind = False
+	# plans name foreign packages by architecture; which is foreign must not
+	# depend on the machine the tests run on
+	mod.NATIVE = "amd64"
 	return mod
 
 
@@ -4676,6 +4679,90 @@ class TestBuildChangesAreShown(unittest.TestCase):
 		self.assertIn("Dpkg::Options::=--force-confold", cmd)
 		self.assertEqual((env or {}).get("DEBIAN_FRONTEND"),
 		                 "noninteractive")
+
+
+class TestForeignPackages(unittest.TestCase):
+	"""apt says `Remv steam:i386` and apt-mark lists steam:i386, and plans
+    said `steam`: so the refusal to remove what was selected never saw a
+    foreign package, on a desktop with dozens selected."""
+
+	def setUp(self):
+		self.mod = load()
+		self.said = []
+		for f in ("ewarn", "eerror", "einfo"):
+			setattr(self.mod, f, self.said.append)
+		self.inst = {
+		    "steam": {"Version": "1", "Architecture": "i386"},
+		    "libc6": {"Version": "2", "Architecture": "i386"},
+		    "tree": {"Version": "3", "Architecture": "amd64"}}
+		self.mod.installed_state = lambda: self.inst
+		self.mod.MULTIARCH_INSTANCES.update({"libc6": ["amd64", "i386"]})
+		self.be = self.mod.AptBackend()
+		self.be._sizes = lambda names: {}
+		self.be._installed_version = lambda n: None
+		self.out, self.cmds = "", []
+		self.mod.capture = lambda cmd, env=None: (
+		    self.cmds.append(cmd),
+		    types.SimpleNamespace(returncode=0, stderr="",
+		                          stdout=self.out))[1]
+		self.mod.pick_backend = lambda flag, pretend=False: self.be
+
+	def test_a_selected_foreign_package_is_not_removed_unasked(self):
+		self.out = ("Remv steam:i386 [1]\nInst ufw (1 Debian [amd64])\n")
+		self.be._manual_set = lambda: {"steam:i386"}
+		self.be.merge = lambda *a: self.fail("merged")
+		with contextlib.redirect_stdout(io.StringIO()) as out, \
+		     self.assertRaises(SystemExit):
+			self.mod.main(["ufw"])
+		self.assertIn("steam:i386-1 (selected)", out.getvalue())
+
+	def test_both_architectures_have_a_row(self):
+		self.out = ("Inst libc6 [1] (2 Debian [amd64])\n"
+		            "Inst libc6:i386 [1] (2 Debian [i386])\n"
+		            "Inst tree:amd64 [1] (3 Debian [amd64])\n")
+		self.assertEqual([m[0] for m in self.be.resolve(["x"])],
+		                 ["libc6", "libc6:i386", "tree"])
+
+	def test_what_an_atom_means(self):
+		for atom, want in (("steam", "steam:i386"), ("tree", "tree"),
+		                   ("steam:i386", "steam:i386"), ("libc6", "libc6"),
+		                   ("libc6:i386", "libc6:i386"),
+		                   ("libc6:amd64", "libc6"), ("tree:i386", None),
+		                   ("nosuch", None)):
+			self.assertEqual(self.mod.installed_as(atom, self.inst), want,
+			                 atom)
+
+	def test_unmerge_takes_the_architecture(self):
+		self.out = "Remv steam:i386 [1]\n"
+		for atom in ("steam", "steam:i386"):
+			self.assertEqual(self.be.unmerge_candidates(
+			    [atom], {"ask": False, "pretend": False}),
+			    [("steam:i386", "1")])
+		self.assertEqual(self.cmds[-1][-1], "steam:i386")
+
+	def test_one_of_two_architectures_is_judged_by_apt(self):
+		"""Names alone cannot: steam needs the i386 libc6 and not the other."""
+		self.out = "Remv steam:i386 [1]\nRemv libc6:i386 [2]\n"
+		self.assertEqual(self.mod.depclean_named(
+		    self.inst, ["libc6:i386"], self.be.takes_along),
+		    ([], {"libc6:i386": ["steam:i386"]}))
+		self.assertEqual(self.mod.depclean_named(
+		    self.inst, ["libc6:i386", "steam:i386"], self.be.takes_along),
+		    (["libc6:i386", "steam:i386"], {}))
+
+	def test_exclude_and_with_reach_it_by_either_name(self):
+		for pattern in ("steam", "steam:i386", "steam:*"):
+			self.assertTrue(em.excluded("steam:i386", [pattern]), pattern)
+		row = ("libgbm1:i386", "2", "1", 0, "ebuild", "")
+		self.mod._wall_from_merges([row], {"libgbm1"})
+		with self.assertRaises(self.mod.NduWall):
+			self.mod._wall_from_merges([row], set())
+
+	def test_deselect_finds_it(self):
+		self.be._manual_set = lambda: {"steam:i386"}
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.assertEqual(self.be.deselect(["steam"], True),
+			                 ["steam:i386"])
 
 
 class TestUpdateNotes(unittest.TestCase):

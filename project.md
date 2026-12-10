@@ -2798,6 +2798,22 @@ kept back and whether by a hold, how many updates `-u` without `-D` leaves,
 and the age of the lists from one day up. Syncing by itself was rejected:
 `-p` writes nothing, and Portage does not either.
 
+### A multiarch system has names with architectures in them (2026-12-10)
+
+apt writes `Remv steam:i386`, `apt-mark` lists `steam:i386`, and every plan
+here said `steam`. So the refusal to remove what was selected, written the
+same day, never saw a foreign package, on a desktop with dozens selected;
+libc6 had two identical rows; and `emerge -C steam:i386` was "not
+installed". On the apt backend a package is named as apt names it now:
+bare when native, `name:arch` when not (`arch_name()`), and an atom is
+resolved to that by `installed_as()`. Which of two installed architectures
+something needs is asked of apt, since `installed_state()` is keyed by name
+alone. The dpkg backend still knows one architecture, by decision.
+
+A set's members on hold are left out of the request and reported: named on
+apt's command line, one with an update made apt refuse the whole of
+`emerge -u @world`, after a simulation that had accepted it.
+
 ## A green check is not evidence until you know what it checked
 
 The parity lesson above came from diffing two implementations. This one came
