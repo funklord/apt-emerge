@@ -7578,6 +7578,16 @@ class TestParsedOutputIsNotTranslated(unittest.TestCase):
 		self.mod.AptBackend()._policy_batch(["bash"])
 		self.assertEqual(self.envs[0].get("LC_ALL"), "C")
 
+	def test_the_candidate_is_read_in_c(self):
+		"""What every registry build asks of nodejs, rustc and its build
+        tools; in German it answered that the archive has none of them."""
+		class R:
+			stdout, stderr, returncode = "", "", 0
+		self.mod.capture = lambda cmd, env=None: (
+		    self.envs.append(env or {}), R)[1]
+		self.mod.AptBackend._candidate("nodejs")
+		self.assertEqual(self.envs[0].get("LC_ALL"), "C")
+
 	def test_the_merge_stream_is_read_in_c(self):
 		self.record_popen()
 		be = self.mod.AptBackend()

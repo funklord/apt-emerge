@@ -5373,7 +5373,7 @@ class AptBackend:
 	@staticmethod
 	def _candidate(package):
 		"""The version `apt-get install` would choose, or None."""
-		r = capture(["apt-cache", "policy", package])
+		r = capture(["apt-cache", "policy", package], env=parse_env())
 		m = re.search(r"^\s*Candidate:\s*(\S+)", r.stdout, re.M)
 		return m[1] if m and m[1] != "(none)" else None
 
