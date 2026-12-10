@@ -317,7 +317,13 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
 - `-b`/`--buildpkg`, `-B`/`--buildpkgonly` (apt only).
 - `--dispatch-conf` / `--etc-update` (config merging).
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).
-- Accepted-but-ignored for muscle memory: `-N`, `-q`, `-t`.
+- **Portage's option grammar** is brought to one spelling by `portage_args()`
+  before `main()` reads it: `--ask n`, `--ask=n`, `-j4`, `--backtrack 30`,
+  and `EMERGE_DEFAULT_OPTS` in front. What asks for something that already
+  happens here (`-k`, `-g`) or that Debian has no notion of (`-N`,
+  `--with-bdeps`) is accepted and ignored (`IGNORED_OPTS`); **an option that
+  would change the result is never in that list**, it is implemented or
+  refused. `-jN` is `parallel=N` for a source build.
 
 ---
 

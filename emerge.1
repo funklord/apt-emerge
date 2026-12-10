@@ -64,7 +64,7 @@ and only where no installed package needs them.
 .B --verbose
 shows what does.
 .TP
-.B --deselect
+.BR --deselect ", " -W
 Remove the given packages from the
 .B @selected
 set without unmerging anything. Use it when a package should stay installed
@@ -306,8 +306,31 @@ Skip signature checking during
 .B --sync
 on the dpkg backend.
 .TP
-.BR --newuse ", " -N ", " --quiet ", " -q ", " -t
-Accepted for muscle-memory compatibility and ignored.
+.BI --jobs= n\fR,\ \fB-j n
+Compile a source build with
+.I n
+parallel jobs:
+.BI parallel= n
+in
+.BR DEB_BUILD_OPTIONS .
+The default is one per processor.
+.TP
+.B --ignore-default-opts
+Leave
+.B EMERGE_DEFAULT_OPTS
+out of this run.
+.TP
+.BR --newuse ", " -N ", " --changed-use ", " -U ", " --quiet ", " -q ", " --tree ", " -t ", " --usepkg ", " -k ", " --usepkgonly ", " -K ", " --getbinpkg ", " -g ", " --getbinpkgonly ", " -G ", " --with-bdeps ", " --autounmask ", " --load-average
+Accepted and ignored, with the options related to them: each asks for what
+already happens here, or for something Debian has no notion of.
+.PP
+.BR --ask ", " --verbose ", " --deep " and " --buildpkg
+take
+.B y
+or
+.BR n ,
+as
+.BR --ask=n .
 .PP
 An unrecognised long option is an error, not something quietly discarded \(em
 .B --no-dep-upgrades
@@ -444,6 +467,13 @@ Force a backend
 as
 .B --backend
 does.
+.TP
+.B EMERGE_DEFAULT_OPTS
+Options put in front of every command line, as in
+.BR make.conf .
+A later
+.B --ask=n
+takes one back.
 .TP
 .B DEB_BUILD_OPTIONS
 Passed through to source builds

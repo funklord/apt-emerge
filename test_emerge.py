@@ -6479,6 +6479,74 @@ class TestArgParsing(unittest.TestCase):
 		self.assertIn("--oneshot", self.parse([]))
 
 
+class TestPortageSpellings(unittest.TestCase):
+	"""The option grammar a Gentoo user's fingers and scripts produce. Every
+    line here used to stop at "unknown option"."""
+
+	def setUp(self):
+		self.mod = load()
+		self.errors = []
+		self.mod.eerror = self.errors.append
+		self.addCleanup(os.environ.pop, "EMERGE_DEFAULT_OPTS", None)
+		os.environ.pop("EMERGE_DEFAULT_OPTS", None)
+		self.seen = []
+
+		class Backend:
+			name = "apt"
+			removals = ()
+
+			def resolve(be, targets, **kw):
+				self.seen.append((targets, kw))
+				return []
+		self.be = Backend()
+		self.mod.pick_backend = lambda flag, pretend=False: self.be
+		self.mod._pypi_upgrades = lambda be, pkgs, opts: []
+
+	def resolved(self, *argv):
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.mod.main(list(argv))
+		targets, kw = self.seen.pop()
+		return targets, kw["update"], kw["deep"]
+
+	def test_the_gentoo_world_upgrade(self):
+		self.assertEqual(
+		    self.resolved("-auDUN", "--with-bdeps=y", "--quiet-build", "y",
+		                  "--load-average", "8.5", "-j4", "@world"),
+		    (["@world"], True, True))
+
+	def test_tree_is_accepted_as_the_help_says(self):
+		self.assertEqual(self.resolved("--tree", "nano")[0], ["nano"])
+
+	def test_a_value_is_not_taken_for_a_package(self):
+		self.assertEqual(self.resolved("--ask", "n", "--jobs", "4", "nano"),
+		                 (["nano"], False, False))
+		self.assertEqual(self.mod.JOBS, 4)
+
+	def test_a_package_is_not_taken_for_a_value(self):
+		self.assertEqual(self.resolved("--quiet", "nano", "--deep", "sl")[0],
+		                 ["nano", "sl"])
+
+	def test_default_opts_come_first_and_can_be_taken_back(self):
+		os.environ["EMERGE_DEFAULT_OPTS"] = "--deep --update"
+		self.assertEqual(self.resolved("nano"), (["nano"], True, True))
+		self.assertEqual(self.resolved("--deep=n", "nano"),
+		                 (["nano"], True, False))
+		self.assertEqual(self.resolved("--ignore-default-opts", "nano"),
+		                 (["nano"], False, False))
+
+	def test_jobs_reach_the_build(self):
+		self.resolved("-j3", "nano")
+		self.assertEqual(self.mod.AptBackend._build_use().split()[-1],
+		                 "parallel=3")
+
+	def test_nonsense_is_still_refused(self):
+		for argv in (["--ask=maybe", "nano"], ["-jx", "nano"],
+		             ["--jobs=0", "nano"], ["--backtrack"],
+		             ["--pretend=n", "nano"]):
+			with self.subTest(argv=argv), self.assertRaises(SystemExit):
+				self.resolved(*argv)
+
+
 class TestLoadConf(unittest.TestCase):
 	"""dispatch-conf.conf uses Gentoo's key names, so an operator can bring
     habits across. Unknown keys must be ignored rather than crash."""

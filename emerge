@@ -2433,6 +2433,7 @@ class NduIncomplete(RuntimeError):
 # exhaustive retry; 0 disables the retry entirely.
 STEP_BUDGET = 200000
 BACKTRACK = 10                    # Portage's default, and its spelling
+JOBS = 0                          # -jN for a source build; 0 is not given
 
 def _with_arg(allow, movers):
 	"""The --with argument to suggest in a wall message.
@@ -5059,8 +5060,13 @@ class AptBackend:
 	@staticmethod
 	def _build_use():
 		"""DEB_BUILD_OPTIONS is the closest thing Debian has to USE flags."""
-		return os.environ.get("DEB_BUILD_OPTIONS",
-		                      f"nocheck parallel={os.cpu_count()}")
+		use = os.environ.get("DEB_BUILD_OPTIONS",
+		                     f"nocheck parallel={os.cpu_count()}")
+		if JOBS:                        # -jN, which is what parallel= is
+			use = " ".join([w for w in use.split()
+			                if not w.startswith("parallel=")]
+			               + [f"parallel={JOBS}"])
+		return use
 
 	def _src_version(self, pkg):
 		r = capture(["apt-cache", "showsrc", pkg])
@@ -7241,7 +7247,7 @@ whichever comes first. --help, --version and --info answer and exit.
                  those packages, in @selected or not, and only where no
                  installed package needs them. --verbose shows what does.
 
-   --deselect
+   --deselect (-W)
                  Removes the given packages from the @selected set without
                  unmerging anything. Use it when a package should stay
                  installed but no longer count as something you asked for,
@@ -7379,6 +7385,11 @@ Options:
                  upgrade, and on the apt backend it maps to
                  `apt-get dist-upgrade`.
 
+   --jobs=<n> (-j<n>)
+                 Compile a source build (-b/-B) with <n> parallel jobs:
+                 `parallel=<n>` in DEB_BUILD_OPTIONS. The default is one per
+                 processor.
+
    --fetchonly (-f)
                  Instead of performing the merge, just perform the fetches
                  for all packages (main package as well as all
@@ -7477,18 +7488,95 @@ Debian notes:
    work. The dpkg backend verifies the SHA256 of every fetched .deb
    against the index, and the index itself against the archive's signed
    Release file (see --sync and --no-verify above).
-   --newuse (-N), --quiet (-q) and --tree (-t) are accepted for
-   muscle-memory compatibility and ignored.
+   Options asking for what already happens here, or for something Debian
+   has no notion of, are accepted and ignored: --newuse (-N),
+   --changed-use (-U), --quiet (-q), --tree (-t), --usepkg (-k),
+   --usepkgonly (-K), --getbinpkg (-g), --getbinpkgonly (-G),
+   --with-bdeps, --autounmask, --load-average and their relatives.
+   --ask, --verbose, --deep and --buildpkg take y or n, as --ask=n.
+   EMERGE_DEFAULT_OPTS holds options put in front of every command line;
+   --ignore-default-opts leaves them out for one run.
 
 For more help consult the man page, emerge(1), if you installed the package;
 otherwise this is it.
 """
 
 LONG_FLAGS = {"--ask": "a", "--verbose": "v", "--pretend": "p", "--update": "u",
-              "--deep": "D", "--newuse": "N", "--search": "s",
+              "--deep": "D", "--search": "s",
               "--searchdesc": "S", "--unmerge": "C", "--fetchonly": "f",
-              "--oneshot": "1", "--quiet": "q",
+              "--oneshot": "1", "--deselect": "W", "--depclean": "c",
               "--buildpkg": "b", "--buildpkgonly": "B"}
+
+FLAG_OPTS = {"a": "ask", "v": "verbose", "p": "pretend", "u": "update",
+             "D": "deep", "s": "search", "S": "searchdesc", "C": "unmerge",
+             "f": "fetchonly", "1": "oneshot", "c": "depclean",
+             "W": "deselect", "b": "buildpkg", "B": "buildpkgonly"}
+
+# Options Portage users type every day that ask for what already happens here
+# (repository packages are binary: -k, -g) or for something Debian has no
+# notion of (USE flags, slots). Refusing the line over one of them would make
+# a working command fail; anything that would change the result is refused.
+IGNORED_LETTERS = "NUqtkKgG"
+IGNORED_OPTS = {
+    "--newuse", "--changed-use", "--changed-deps", "--changed-slot",
+    "--quiet", "--quiet-build", "--quiet-fail", "--quiet-unmerge-warn",
+    "--nospinner", "--tree", "--columns", "--unordered-display",
+    "--usepkg", "--usepkgonly", "--getbinpkg", "--getbinpkgonly",
+    "--with-bdeps", "--with-bdeps-auto", "--complete-graph",
+    "--dynamic-deps", "--verbose-conflicts", "--rebuilt-binaries",
+    "--binpkg-respect-use", "--binpkg-changed-deps", "--load-average",
+    "--autounmask", "--autounmask-write", "--autounmask-continue",
+    "--autounmask-backtrack", "--ignore-default-opts"}
+# The ones of ours that Portage lets say no, as `--ask=n` or `--ask n`: the
+# way to take back something EMERGE_DEFAULT_OPTS turned on.
+YES_NO_OPTS = {"--ask", "--verbose", "--deep", "--buildpkg"}
+
+
+def portage_args(argv):
+	"""argv with Portage's other spellings brought down to the one main()
+    reads: `--ask n` and `--ask=n`, `--backtrack 30`, `-j4`, and the options
+    in IGNORED_OPTS dropped along with their value."""
+	out, rest = [], list(argv)
+	while rest:
+		arg = rest.pop(0)
+		name, eq, value = arg.partition("=")
+		following = rest[0] if rest else None
+		if arg == "--with":
+			# main() says what is wrong with a missing or odd value
+			out += [arg] + rest[:1]
+			del rest[:1]
+		elif name == "--jobs" or re.fullmatch(r"-j\d*", arg):
+			value = value if eq else arg[2:] if name != "--jobs" else ""
+			if not value and not eq and (following or "").isdigit():
+				value = rest.pop(0)
+			out.append(f"--jobs={value}")
+		elif arg == "--backtrack":
+			out.append(f"{arg}={following or ''}")
+			del rest[:1]
+		elif name in IGNORED_OPTS:
+			if not eq and re.fullmatch(r"y|n|[\d.]+", following or ""):
+				del rest[:1]
+		elif name in YES_NO_OPTS:
+			if not eq and following in ("y", "n"):
+				value = rest.pop(0)
+			elif name == "--deep" and value.isdigit():
+				value = "n" if int(value) == 0 else "y"
+			if value not in ("", "y", "n") or eq and not value:
+				eerror(f"{name} takes y or n, got '{value}'."); sys.exit(1)
+			out.append(name + ("=n" if value == "n" else ""))
+		else:
+			out.append(arg)
+	return out
+
+
+def default_opts(argv):
+	"""What EMERGE_DEFAULT_OPTS adds in front of the command line."""
+	if "--ignore-default-opts" in argv:
+		return []
+	try:
+		return shlex.split(os.environ.get("EMERGE_DEFAULT_OPTS", ""))
+	except ValueError as e:
+		eerror(f"EMERGE_DEFAULT_OPTS cannot be read: {e}"); sys.exit(1)
 
 # A Portage category: lowercase words joined by hyphens, then a slash --
 # app-misc/sl, sys-apps/portage, virtual/editor. Debian has no categories, so
@@ -7691,11 +7779,12 @@ def main(argv):
 	# argv order `emerge --info --backend=dpkg` reported the apt backend
 	# and `emerge --backend=dpkg --info` reported the dpkg one -- the same
 	# command, two answers, depending on which word came first.
+	if not argv:
+		print(HELP); return
+	argv = portage_args(default_opts(argv)) + portage_args(argv)
 	for arg in argv:
 		if arg.startswith("--backend="):
 			backend_flag = arg.split("=", 1)[1]
-	if not argv:
-		print(HELP); return
 	for arg in argv:
 		# First, before anything else claims the token: a bare `--with` takes
 		# the very next argument, whatever it is. Testing this further down
@@ -7715,10 +7804,14 @@ def main(argv):
 			backend_flag = arg.split("=", 1)[1]; continue
 		if arg == "--sync":
 			opts["sync"] = True; continue
-		if arg == "--depclean":
-			opts["depclean"] = True; continue
-		if arg == "--deselect":
-			opts["deselect"] = True; continue
+		if arg.endswith("=n") and arg[:-2] in YES_NO_OPTS:
+			opts[FLAG_OPTS[LONG_FLAGS[arg[:-2]]]] = False; continue
+		if arg.startswith("--jobs="):
+			val = arg.split("=", 1)[1]
+			if val and (not val.isdigit() or int(val) == 0):
+				eerror(f"--jobs takes a number, got '{val}'."); sys.exit(1)
+			globals()["JOBS"] = int(val or 0)
+			continue
 		if arg in ("--dispatch-conf", "--etc-update", "--config-update"):
 			opts["dispatch"] = True; continue
 		if arg == "--no-dep-upgrade":
@@ -7772,21 +7865,9 @@ def main(argv):
 			eerror(f"unknown option: {arg}"); sys.exit(1)
 		if arg.startswith("-") and len(arg) > 1:
 			for ch in arg[1:]:
-				if   ch == "a": opts["ask"] = True
-				elif ch == "v": opts["verbose"] = True
-				elif ch == "p": opts["pretend"] = True
-				elif ch == "u": opts["update"] = True
-				elif ch == "D": opts["deep"] = True
-				elif ch == "s": opts["search"] = True
-				elif ch == "S": opts["searchdesc"] = True
-				elif ch == "C": opts["unmerge"] = True
-				elif ch == "f": opts["fetchonly"] = True
-				elif ch == "1": opts["oneshot"] = True
-				elif ch == "c": opts["depclean"] = True
-				elif ch == "b": opts["buildpkg"] = True
-				elif ch == "B": opts["buildpkgonly"] = True
-				elif ch in "Nqt": pass
-				else:
+				if ch in FLAG_OPTS:
+					opts[FLAG_OPTS[ch]] = True
+				elif ch not in IGNORED_LETTERS:
 					eerror(f"unknown option: -{ch}"); sys.exit(1)
 		elif not arg.startswith("-"):
 			if arg in ("world", "@world"):
