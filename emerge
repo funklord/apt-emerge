@@ -4958,7 +4958,8 @@ class DpkgBackend:
 				name = st["Package"]
 				iv = inst.get(name, {}).get("Version", "[ Not Installed ]")
 				print_search_hit(name, st["Version"], iv,
-				                 st.get("Description", "").splitlines()[0],
+				                 (st.get("Description", "").splitlines()
+				                  or [""])[0],
 				                 int(st.get("Size", 0)))
 
 # ---------------------------------------------------------------------------
