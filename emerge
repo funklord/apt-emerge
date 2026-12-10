@@ -834,6 +834,9 @@ _PYPI_BACKEND_FLOORS = {"hatchling": "hatchling>=1.26.0"}
 _PYPI_BUILD_PACKAGES = {"flit-core": "flit", "cython": "cython3",
                         "meson-python": "python3-mesonpy"}
 
+class RegistryMissing(LookupError):
+	"""The registry does not know the name."""
+
 def registry_reader(registry):
 	"""A registry's JSON is somebody else's, and a mirror named in
 	EMERGE_*_INDEX may answer in any shape: a release list that is null,
@@ -847,6 +850,13 @@ def registry_reader(registry):
 		def read(name, *args, **kwargs):
 			try:
 				return reader(name, *args, **kwargs)
+			except urllib.error.HTTPError as e:
+				if e.code != 404:
+					raise
+				# "HTTP Error 404: Not Found" named neither the package nor
+				# where it was looked for, which is all a typo needs
+				raise RegistryMissing(f"{registry} has nothing named "
+				                      f"{name}") from None
 			except (AttributeError, TypeError, KeyError) as e:
 				raise LookupError(
 					f"{name}: {registry} answered in a shape this cannot"
@@ -2244,14 +2254,12 @@ def gem_choose_package(package, ruby=None, index=None):
 	"""gem_choose() for a gem- atom: the gem it names, trying each
 	spelling gem_registry_names() gives. Returns (gem name,) + the
 	choice."""
-	import urllib.error
 	names = gem_registry_names(package)
 	for name in names:
 		try:
 			return (name,) + gem_choose(name, ruby, index)
-		except urllib.error.HTTPError as e:
-			if e.code != 404:
-				raise
+		except RegistryMissing:
+			continue
 	raise LookupError(f"{package}: no gem named "
 	                  f"{' or '.join(names) or package[4:]} on "
 	                  f"{index or GEM_INDEX}")

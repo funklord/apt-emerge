@@ -1022,6 +1022,26 @@ class TestRegistryShapes(unittest.TestCase):
 						read("file://" + where)
 
 
+class TestRegistryMissing(unittest.TestCase):
+	"""A mistyped name answered "HTTP Error 404: Not Found" and no more."""
+
+	def test_every_chooser_names_what_is_missing(self):
+		mod = load()
+
+		def fetch(url, *a, **kw):
+			raise urllib.error.HTTPError(url, self.code, "x", None, None)
+		mod.fetch = fetch
+		for choose in (mod.pypi_choose, mod.cargo_choose, mod.npm_choose,
+		               mod.gem_choose):
+			with self.subTest(choose=choose.__name__):
+				self.code = 404
+				with self.assertRaisesRegex(LookupError, "named nosuch"):
+					choose("nosuch")
+				self.code = 500
+				with self.assertRaises(urllib.error.HTTPError):
+					choose("nosuch")
+
+
 class TestSourceShapes(unittest.TestCase):
 	"""Metadata inside a downloaded source is the uploader's, and a shape
 	nobody expected is refused naming the file, never a traceback."""
