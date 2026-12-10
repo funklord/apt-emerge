@@ -3947,6 +3947,52 @@ def refuse_excluded(patterns, merges, removals=()):
 		    f"{', '.join(moved)}. Leave out what needs it as well, or allow "
 		    f"it.")
 
+def dep_givers(dep, state, gives):
+	"""Which packages of `state` ({name: stanza}) answer one `(name, op,
+    version)`, by name or by what they provide; `gives` is _inst_provides()
+    of the same state."""
+	name, op, ver = dep
+	found = []
+	if name in state and (op is None
+	                      or meets(state[name]["Version"], op, ver)):
+		found.append(name)
+	return found + [giver for giver, pver in gives.get(name, ())
+	                if op is None or (pver and meets(pver, op, ver))]
+
+def plan_faults(inst, plan):
+	"""What merging `plan` over `inst` would leave wrong: `[(packages,
+    text)]`, empty when nothing is. Both directions, because dpkg refuses a
+    conflict whichever side declares it, and says nothing at all about an
+    installed package whose `(= version)` dependency the plan replaces."""
+	moved = {st["Package"]: st for st in plan}
+	after = {**inst, **moved}
+	before_gives = DpkgBackend._inst_provides(inst)
+	gives = DpkgBackend._inst_provides(after)
+	faults = []
+	for name, st in after.items():
+		for field, verb in (("Conflicts", "conflicts with"),
+		                    ("Breaks", "breaks")):
+			for alts in parse_depends(st.get(field, "")):
+				for other in dep_givers(alts[0], after, gives):
+					if other != name and (name in moved or other in moved):
+						faults.append(((name, other),
+						    f"{name}-{st['Version']} {verb} "
+						    f"{other}-{after[other]['Version']} -- blocked; "
+						    f"unmerge it first"))
+		if name in moved:
+			continue
+		for field in ("Depends", "Pre-Depends"):
+			for alts in parse_depends(st.get(field, "")):
+				if any(dep_givers(a, after, gives) for a in alts) or \
+				   not any(dep_givers(a, inst, before_gives) for a in alts):
+					continue
+				want = " | ".join(f"{n} ({op} {v})" if op else n
+				                  for n, op, v in alts)
+				faults.append(((name,),
+				    f"{name}-{st['Version']} is installed and needs {want}, "
+				    f"which this merge would take away"))
+	return faults
+
 def needed_by(inst, victims):
 	"""{victim: [installed packages that need it]}, for removing all of
     `victims` at once. A package is needed when a Depends or Pre-Depends of
@@ -3959,15 +4005,8 @@ def needed_by(inst, victims):
 		for giver, _ in givers:
 			if giver in victims:
 				offers.setdefault(virtual, set()).add(giver)
-
-	def stays(dn, op, ver):
-		if dn in inst and dn not in victims and \
-		   (op is None or meets(inst[dn]["Version"], op, ver)):
-			return True
-		return any(giver not in victims
-		           and (op is None or (pver and meets(pver, op, ver)))
-		           for giver, pver in iprov.get(dn, ()))
-
+	after = {n: st for n, st in inst.items() if n not in victims}
+	gives = DpkgBackend._inst_provides(after)
 	users = {}
 	for name, st in inst.items():
 		if name in victims:
@@ -3975,7 +4014,7 @@ def needed_by(inst, victims):
 		for field in ("Depends", "Pre-Depends"):
 			for alts in parse_depends(st.get(field, "")):
 				hit = set().union(*(offers.get(a[0], ()) for a in alts))
-				if not hit or any(stays(*a) for a in alts):
+				if not hit or any(dep_givers(a, after, gives) for a in alts):
 					continue
 				for v in hit:
 					if name not in users.setdefault(v, []):
@@ -4368,10 +4407,27 @@ class DpkgBackend:
 
 	def resolve(self, targets, update=False, deep=False,
 	            no_dep_upgrade=False, allow=None):
-		self._load_index(all_versions=no_dep_upgrade)
+		exact = [t for t in targets if "=" in t]
+		self._load_index(all_versions=no_dep_upgrade or bool(exact))
 		inst = installed_state()
 		self._warn_multiarch()
 		iprov = self._inst_provides(inst)
+		pins = {}
+		for atom in exact:
+			# apt's spelling for one version; the tree holds only that one
+			# for the rest of this run
+			name, _, ver = atom.partition("=")
+			have = self.versions.get(name, [])
+			match = [st for st in have if st["Version"] == ver]
+			if not match:
+				raise RuntimeError(
+				    f'there are no packages to satisfy "{atom}"'
+				    + (f"; the tree has "
+				       f"{', '.join(st['Version'] for st in have)}"
+				       if have else ""))
+			pins[name] = self.pkgs[name] = match[0]
+			self.versions[name] = match
+		targets = [t.partition("=")[0] for t in targets]
 
 		atoms, set_members = self.expand_sets(targets)
 		self._atoms = list(atoms)          # only these get world-file entries
@@ -4389,8 +4445,8 @@ class DpkgBackend:
 			merges = self._resolve_no_upgrade(worklist, atoms, inst, iprov,
 			                                  update, allow)
 		else:
-			merges = self._resolve_inner(worklist, atoms, inst, iprov, update,
-			                             pins={})
+			merges = self._resolve_whole(worklist, atoms, inst, iprov, update,
+			                             pins)
 		if self.onlydeps:
 			# The targets go, their dependencies stay, and nobody is recorded.
 			self._atoms = []
@@ -4495,29 +4551,42 @@ class DpkgBackend:
 			plan.append(st)
 			merges.append((name, st["Version"], old,
 			               int(st.get("Size", 0)), "ebuild", ""))
-
-		for st in plan:
-			for field in ("Conflicts", "Breaks"):
-				for alts in parse_depends(st.get(field, "")):
-					for (cn, op, cv) in alts:
-						vv = None
-						if cn in selected and cn != st["Package"]:
-							vv = selected[cn]["Version"]
-						elif cn in inst and cn not in selected:
-							vv = inst[cn]["Version"]
-						if vv and (op is None or meets(vv, op, cv)):
-							raise RuntimeError(
-							    f"{st['Package']} {field.lower()} with {cn} "
-							    f"-- blocked; unmerge it first")
 		self._plan = plan
 		return merges
 
+	def _resolve_whole(self, worklist, atoms, inst, iprov, update, pins):
+		"""_resolve_inner(), and then what its plan does to everything it
+		does not name. An installed package the plan would conflict with or
+		leave without a dependency -- libfoo-dev (= 1.0) when libfoo moves
+		to 2.0 -- is upgraded along, as apt does, until nothing is wrong or
+		no newer release is left to try."""
+		along = []
+		while True:
+			merges = self._resolve_inner(worklist + along, atoms, inst, iprov,
+			                             update, pins)
+			faults = plan_faults(inst, self._plan)
+			if not faults:
+				return merges
+			moved = {st["Package"] for st in self._plan}
+			newer = sorted({
+			    n for names, _ in faults for n in names
+			    if n in inst and n not in moved and n not in along
+			    and n in self.pkgs and not excluded(n, self.exclude)
+			    and vercmp(self.pkgs[n]["Version"], inst[n]["Version"]) > 0})
+			if not newer:
+				raise RuntimeError("\n".join(text for _, text in faults))
+			along += newer
+
 	def _resolve_no_upgrade(self, worklist, atoms, inst, iprov, update,
 	                        allow=None):
-		"""Whole-closure downgrade search via the shared solver."""
+		"""Whole-closure downgrade search via the shared solver, which knows
+		nothing of Conflicts and Breaks; dpkg would find them half way."""
 		plan, merges = ndu_search(_DpkgIndex(self), inst, iprov,
 		                          worklist, atoms, update, allow)
 		self._plan = plan
+		faults = plan_faults(inst, plan)
+		if faults:
+			raise RuntimeError("\n".join(text for _, text in faults))
 		return merges
 
 	# -- fetch & install ----------------------------------------------------
@@ -4835,6 +4904,14 @@ class _AptIndex:
 					self._provides.setdefault(v, []).append((name, ver))
 		return ordered
 
+	def only(self, name, version):
+		"""Hold `name` to one version, for a `name=version` atom."""
+		match = [st for st in self._load(name) if st["Version"] == version]
+		if not match:
+			raise RuntimeError(f'there are no packages to satisfy '
+			                   f'"{name}={version}"')
+		self._cache[name] = match
+
 	def all_versions(self, name):
 		return self._load(name)
 
@@ -4954,6 +5031,10 @@ class AptBackend:
 		inst = installed_state()
 		iprov = DpkgBackend._inst_provides(inst)
 		index = _AptIndex()
+		for atom in atoms:
+			if "=" in atom:
+				index.only(*atom.split("=", 1))
+		atoms = [a.split("=")[0] for a in atoms]
 		worklist = atoms + members
 		plan, merges = ndu_search(index, inst, iprov, worklist, atoms,
 		                          update, allow)
@@ -8309,8 +8390,13 @@ def main(argv):
 		# @selected, which is how Portage documents adding to the world
 		# file without a rebuild. Every member of a set here is installed.
 		inst = installed_state()
-		have = [p for p in pkgs if p in inst]
-		pkgs = [p for p in pkgs if p not in inst and not p.startswith("@")]
+		have = []
+		for p in pkgs:
+			name, _, ver = p.partition("=")
+			if name in inst and ver in ("", inst[name]["Version"]):
+				have.append(name)
+		pkgs = [p for p in pkgs
+		        if p.partition("=")[0] not in have and not p.startswith("@")]
 		if have and not (opts["oneshot"] or opts["fetchonly"]
 		                 or be.onlydeps):
 			be.select(have, opts["pretend"])

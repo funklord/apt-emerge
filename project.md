@@ -2742,6 +2742,25 @@ could see it. `_apt_change()` is the one way a build changes the system now.
 It simulates first, because a registry build's dependencies are known only
 once its source is unpacked, after the plan was shown.
 
+### The dpkg resolver checked half of what dpkg does (2026-12-10)
+
+It read the Conflicts and Breaks of the packages being merged, by name, and
+not at all under `--no-dep-upgrade`. So a conflict the *installed* package
+declared, or one through a virtual, reached dpkg with the run half done; and
+an upgrade that broke an installed `(= version)` dependent reached nothing,
+since dpkg itself upgrades the library and leaves the dependent broken with
+exit 0 (checked against dpkg directly). `plan_faults()` looks at the system
+as the plan would leave it, both directions, and `_resolve_whole()` upgrades
+what stands in the way where a newer release helps, as apt does, before it
+refuses. `name=version` atoms, which the help had always offered, work on
+this backend and with `--no-dep-upgrade` now; they were "no packages to
+satisfy".
+
+Still open: a versioned `Conflicts` between two upgrades in one plan needs
+the old one unpacked over first, and the unpack order does not see to that.
+Packages that have to coexist during an upgrade use `Breaks`, which dpkg
+handles by deconfiguring.
+
 ## A green check is not evidence until you know what it checked
 
 The parity lesson above came from diffing two implementations. This one came

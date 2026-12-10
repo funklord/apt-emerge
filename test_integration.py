@@ -211,13 +211,15 @@ class DpkgBackendEndToEnd(Narrated):
 		return subprocess.run(cmd, capture_output=True, text=True,
 		                      env=self.env)
 
-	def make_deb(self, name, version, depends=None, pre_depends=None):
+	def make_deb(self, name, version, depends=None, pre_depends=None,
+	             **fields):
 		d = os.path.join(self.dir, "build", f"{name}_{version}")
 		shutil.rmtree(d, ignore_errors=True)
 		os.makedirs(os.path.join(d, "DEBIAN"))
 		os.makedirs(os.path.join(d, "usr/share/emtest"))
 		ctl = [f"Package: {name}", f"Version: {version}",
 		       "Architecture: all", "Maintainer: t <t@t>"]
+		ctl += [f"{k}: {v}" for k, v in fields.items()]
 		if pre_depends:
 			ctl.append(f"Pre-Depends: {pre_depends}")
 		if depends:
@@ -467,6 +469,70 @@ class DpkgBackendEndToEnd(Narrated):
 		                 "the pre-dependent must actually be installed")
 		self.assertTrue(os.path.exists(os.path.join(
 		    self.sysroot, "usr/share/emtest/emtest-front.txt")))
+
+	def release(self, *debs):
+		"""Publish more packages and sync them."""
+		for name, version, fields in debs:
+			self.make_deb(name, version, **fields)
+		self.m.DpkgBackend().sync(verify=False)
+
+	def test_an_upgrade_takes_its_exact_dependents_along(self):
+		"""dpkg does not mind: it upgrades lib and leaves lib-dev (= 1.0)
+        broken. The resolver used to let it."""
+		exact = {"depends": "emtest-lib (= 1.0)"}
+		self.release(("emtest-lib", "1.0", {}), ("emtest-dev", "1.0", exact))
+		self.merge(["emtest-dev", "emtest-lib"])
+		self.release(("emtest-lib", "2.0", {}))
+		with self.subTest("refused while no newer dependent exists"):
+			with self.assertRaises(RuntimeError) as cm:
+				self.merge(["emtest-lib"], update=True)
+			self.assertIn("emtest-dev-1.0 is installed and needs "
+			              "emtest-lib (= 1.0)", str(cm.exception))
+		self.release(("emtest-dev", "2.0", {"depends": "emtest-lib (= 2.0)"}))
+		self.merge(["emtest-lib"], update=True)
+		self.assertEqual(self.installed(),
+		                 {"emtest-lib": "2.0", "emtest-dev": "2.0"})
+		with self.subTest("dpkg agrees that nothing is broken"):
+			r = self.sh("dpkg", f"--root={self.sysroot}", "--audit")
+			self.assertEqual(r.stdout, "")
+
+	def test_a_package_the_merge_breaks_is_upgraded_along(self):
+		self.release(("emtest-old", "1.0", {}))
+		self.merge(["emtest-old"])
+		self.release(("emtest-old", "2.0", {}),
+		             ("emtest-new", "1.0", {"Breaks": "emtest-old (<< 2)"}))
+		self.merge(["emtest-new"])
+		self.assertEqual(self.installed(),
+		                 {"emtest-old": "2.0", "emtest-new": "1.0"})
+
+	def test_a_conflict_the_installed_package_declares_is_seen(self):
+		"""Only the new package's own Conflicts were read, so this reached
+        dpkg, which refused it with the run half done."""
+		self.release(("emtest-mta", "1.0",
+		              {"Provides": "emtest-agent",
+		               "Conflicts": "emtest-agent"}),
+		             ("emtest-other", "1.0", {"Provides": "emtest-agent"}),
+		             ("emtest-lib", "1.0", {}))
+		self.merge(["emtest-mta"])
+		for kw in ({}, {"no_dep_upgrade": True}):
+			with self.subTest(**kw), self.assertRaises(RuntimeError) as cm:
+				self.merge(["emtest-lib", "emtest-other"], **kw)
+			self.assertIn("emtest-mta-1.0 conflicts with emtest-other-1.0",
+			              str(cm.exception))
+		self.assertEqual(self.installed(), {"emtest-mta": "1.0"})
+
+	def test_an_exact_version(self):
+		self.release(("emtest-app", "1.0", {}), ("emtest-app", "2.0", {}))
+		self.merge(["emtest-app=1.0"])
+		self.assertEqual(self.installed(), {"emtest-app": "1.0"})
+		self.assertIn("emtest-app", self.world())
+		self.merge(["emtest-app"])
+		self.merge(["emtest-app=1.0"])
+		with self.subTest("a downgrade asked for by version happens"):
+			self.assertEqual(self.installed(), {"emtest-app": "1.0"})
+		with self.assertRaises(RuntimeError) as cm:
+			self.merge(["emtest-app=3.0"])
+		self.assertIn("the tree has 2.0, 1.0", str(cm.exception))
 
 	def test_a_pre_dependency_is_fully_configured_not_merely_unpacked(self):
 		"""The half that makes the merge real rather than half-done: both
