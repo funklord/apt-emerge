@@ -107,6 +107,13 @@ below.
 .B --list-sets
 Print the sets that can be named.
 .TP
+.BR --resume ", " -r
+Finish a merge that failed or was interrupted: configure what was left
+unpacked, and on the apt backend fetch what is missing for it. Takes no
+packages;
+.B --pretend
+shows what is unfinished.
+.TP
 .BR --search ", " -s
 Search for a case-insensitive regular expression in package names.
 .TP

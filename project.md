@@ -322,6 +322,11 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
   because `--reinstall` would reinstall it, and the check alone carries it.
   `--onlydeps` simulates twice: the second run names what the first would
   have brought in, less the targets.
+- `--resume`/`-r` (2026-12-10) -- Portage's verb for a merge that failed or
+  was interrupted, and the state apt refuses everything else in. It runs
+  `dpkg --configure -a`, then on apt `install --fix-broken` as an ordinary
+  merge: same plan, same consent to removals. Failures name it
+  (`resume_hint()`) when `unfinished_packages()` finds anything.
 - `-b`/`--buildpkg`, `-B`/`--buildpkgonly` (apt only).
 - `--dispatch-conf` / `--etc-update` (config merging).
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).

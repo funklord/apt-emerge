@@ -4522,6 +4522,13 @@ class DpkgBackend:
 		"""{name: stanza} at the versions planned, for --tree."""
 		return {st["Package"]: st for st in self._plan}
 
+	removals = ()
+
+	def resolve_repair(self):
+		"""Nothing beyond what dpkg can configure: what is missing for it is
+		named by dpkg, and `emerge` of that is an ordinary merge."""
+		return []
+
 	def _resolve_inner(self, worklist, atoms, inst, iprov, update, pins):
 		"""Core resolver. `pins` maps name -> chosen stanza, overriding the
         default 'newest' pick (used by the no-upgrade search to force older
@@ -4730,7 +4737,7 @@ class DpkgBackend:
 			"""Bail out, but not before recording the state of whatever did
             get installed and announcing any config files dpkg parked."""
 			archive_settled(conf, [st["Package"] for st in self._plan])
-			efail(msg)
+			eblock(msg + resume_hint())
 			pending_notice(conf)
 			sys.exit(1)
 
@@ -5120,6 +5127,16 @@ class AptBackend:
 					out.setdefault(st["Package"], st)
 		return out
 
+	def resolve_repair(self):
+		"""Plan what apt needs to make a half-done system whole."""
+		self._atoms = []
+		self._action = ["install", "--fix-broken"]
+		stdout, raw = self._simulate()
+		self.removals = apt_removals(stdout, self._installed_version)
+		self._merges = [(n, new, old, 0, "ebuild", "")
+		                for n, _, new, old in raw]
+		return self._merges
+
 	def _hold_excluded(self):
 		"""apt arguments that leave what --exclude names as it is, for this
 		one run: the installed version for what is installed, and `name-`,
@@ -5149,7 +5166,7 @@ class AptBackend:
 		            + self._action)
 		if r.returncode != 0:
 			raise RuntimeError((r.stderr or r.stdout).strip()
-			                   .replace("E: ", ""))
+			                   .replace("E: ", "") + resume_hint())
 		raw = []
 		for line in r.stdout.splitlines():
 			m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ",
@@ -5280,7 +5297,7 @@ class AptBackend:
 		archive_settled(conf, [m[0] for m in merges])
 		pending_notice(conf)
 		if rc != 0:
-			efail(BOLD("emerge failed; see output above."))
+			eblock("emerge failed; see output above." + resume_hint())
 			sys.exit(rc)
 
 	def unmerge_candidates(self, targets, opts):
@@ -7664,6 +7681,12 @@ whichever comes first. --help, --version and --info answer and exit.
    --list-sets   Prints the sets that can be named: @selected, @system and
                  @world.
 
+   --resume (-r)
+                 Finish a merge that failed or was interrupted: configure
+                 what was left unpacked, and on the apt backend fetch what
+                 is missing for it. Takes no packages; --pretend shows what
+                 is unfinished.
+
    --search (-s) Searches for matches of the supplied string in the synced
                  tree. The search string is a case-insensitive regular
                  expression matched against package names.
@@ -7908,14 +7931,14 @@ LONG_FLAGS = {"--ask": "a", "--verbose": "v", "--pretend": "p", "--update": "u",
               "--oneshot": "1", "--deselect": "W", "--depclean": "c",
               "--buildpkg": "b", "--buildpkgonly": "B",
               "--noreplace": "n", "--onlydeps": "o", "--tree": "t",
-              "--changelog": "l"}
+              "--changelog": "l", "--resume": "r"}
 
 FLAG_OPTS = {"a": "ask", "v": "verbose", "p": "pretend", "u": "update",
              "D": "deep", "s": "search", "S": "searchdesc", "C": "unmerge",
              "f": "fetchonly", "1": "oneshot", "c": "depclean",
              "W": "deselect", "b": "buildpkg", "B": "buildpkgonly",
              "n": "noreplace", "o": "onlydeps", "t": "tree",
-             "l": "changelog"}
+             "l": "changelog", "r": "resume"}
 
 # Options Portage users type every day that ask for what already happens here
 # (repository packages are binary: -k, -g) or for something Debian has no
@@ -8201,6 +8224,72 @@ def configure_packages(names, pretend):
 	if rc:
 		sys.exit(rc)
 
+def unfinished_packages():
+	"""[(name, version, state)] for what dpkg began and did not finish: a
+    merge that failed or was killed leaves packages unpacked, or half
+    configured, and apt refuses everything else until they are settled."""
+	with open(STATUS, encoding="utf-8", errors="replace") as f:
+		stanzas = parse_stanzas(f.read())
+	out = []
+	for st in stanzas:
+		state = (st.get("Status", "").split() or ["not-installed"])[-1]
+		if state not in ("installed", "not-installed", "config-files"):
+			out.append((st["Package"], st.get("Version", "?"), state))
+	return sorted(out)
+
+def resume_hint():
+	"""A last line for a failure, where --resume is the way on."""
+	try:
+		stuck = unfinished_packages()
+	except OSError:
+		return ""
+	return ("\nA merge was left unfinished; `emerge --resume` finishes it."
+	        if stuck else "")
+
+def resume(be, opts):
+	"""--resume: finish what an interrupted merge began. dpkg configures
+    what it can, and on the apt backend apt then fetches what is missing or
+    removes what cannot stay, under the same plan and the same consent as
+    any merge."""
+	pending = unfinished_packages()
+	try:
+		merges = be.resolve_repair()
+	except RuntimeError as e:
+		eblock(str(e)); sys.exit(1)
+	if not (pending or merges or be.removals):
+		einfo("Nothing to resume; no merge was left unfinished.")
+		return
+	if pending:
+		print("\nThese packages were left unfinished:\n")
+		for name, version, state in pending:
+			print(f"[{YELLOW(state)}] {BGREEN(name + '-' + version)}")
+	if merges:
+		print("\nThese are needed to finish them:\n")
+		print_merge_list(merges, opts["verbose"])
+	show_removals(be, be.removals, opts, about_to_ask=True)
+	if opts["pretend"]:
+		return
+	if opts["ask"] and not ask_continue("finish"):
+		print("\nQuitting."); sys.exit(1)
+	need_root()
+	# First, and allowed to fail: apt will not start at all after a dpkg
+	# that was killed, and cannot be blamed on a dependency still missing.
+	r = capture(["dpkg", "--force-confold", "--force-confdef",
+	             "--configure", "-a"], env=dpkg_env())
+	if merges or be.removals:
+		be.merge(merges, [], dict(opts, oneshot=True, fetchonly=False))
+	left = unfinished_packages()
+	if left:
+		if r.returncode != 0:
+			print(r.stderr, file=sys.stderr)
+		efail("still unfinished: " + ", ".join(
+		    f"{n} ({state})" for n, _, state in left))
+		sys.exit(1)
+	print(f"{ARROW} {len(pending)} package(s) finished.")
+	conf = load_conf()
+	archive_settled(conf, [n for n, *_ in pending])
+	pending_notice(conf)
+
 def backend_name(forced):
 	"""Which backend would be used, without constructing it.
 
@@ -8232,7 +8321,7 @@ def main(argv):
 	                           "buildpkg", "buildpkgonly", "dispatch",
 	                           "no_dep_upgrade", "no_verify", "noreplace",
 	                           "onlydeps", "keep_going", "tree", "changelog",
-	                           "config")}
+	                           "config", "resume")}
 	pkgs, backend_flag = [], None
 	# Read --backend= before the loop, not during it. `--info` and `-V`
 	# answer and return from inside the loop, so with the flag read in
@@ -8381,6 +8470,7 @@ def main(argv):
 	    ("--unmerge", opts["unmerge"]),
 	    ("--dispatch-conf", opts["dispatch"]),
 	    ("--config", opts["config"]),
+	    ("--resume", opts["resume"]),
 	    ("--buildpkg", opts["buildpkg"] or opts["buildpkgonly"]),
 	) if on]
 	if len(actions) > 1:
@@ -8421,6 +8511,12 @@ def main(argv):
 		eerror("--no-dep-upgrade does not reach a source build: apt-get "
 		       "build-dep chooses what that installs. See -p for the plan.")
 		sys.exit(1)
+
+	if opts["resume"]:
+		if pkgs:
+			eerror("--resume finishes the last merge; it takes no packages.")
+			sys.exit(1)
+		resume(be, opts); return
 
 	if opts["sync"]:
 		# the apt backend's sync is apt-get update, which verifies on its own

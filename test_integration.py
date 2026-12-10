@@ -972,6 +972,27 @@ class AptBackendEndToEnd(Narrated):
 		self.make_deb("emtest-other", "2.0")
 		self.publish()
 
+	def test_resume_finishes_what_was_left_unpacked(self):
+		"""A merge killed between unpack and configure, with a dependency
+        still to come: apt refuses every other request in this state."""
+		self.make_deb("emtest-lib", "1.0")
+		self.make_deb("emtest-app", "1.0", depends="emtest-lib")
+		self.publish()
+		self.m = self.load()
+		self.emerge("--resume")            # nothing to do is not an error
+		r = self.sh("dpkg", f"--root={self.sysroot}", "--force-not-root",
+		            f"--log={self.dir}/dpkg.log", "--unpack",
+		            os.path.join(self.repo, "emtest-app_1.0_all.deb"))
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.assertEqual(self.m.unfinished_packages(),
+		                 [("emtest-app", "1.0", "unpacked")])
+		self.emerge("--resume", "-p")
+		self.assertNotIn("emtest-lib", self.installed())
+		self.emerge("--resume")
+		self.assertEqual(self.m.unfinished_packages(), [])
+		self.assertEqual(self.installed(),
+		                 {"emtest-app": "1.0", "emtest-lib": "1.0"})
+
 	def test_tree_reads_the_planned_versions(self):
 		self.two_generations()
 		be = self.m.AptBackend()
@@ -1394,6 +1415,24 @@ class AptlessHttpEndToEnd(Narrated):
 		self.m.main(["-1", "emtest-http"])
 		self.assertEqual(self.installed().get("emtest-http"), "1.0")
 		self.assertEqual(self.world(), [])
+
+	def test_resume_through_main(self):
+		self.make_deb("emtest-lib", "1.0")
+		self.make_deb("emtest-http", "1.0", depends="emtest-lib")
+		self.write_index(["emtest-lib_1.0_all.deb",
+		                  "emtest-http_1.0_all.deb"], compression="gz")
+		self.m.main(["--sync"])
+		r = self.m.capture(["dpkg", "--unpack", os.path.join(
+		    self.repo, "emtest-http_1.0_all.deb")])
+		self.assertEqual(r.returncode, 0, r.stderr)
+		with self.subTest("what still lacks a dependency is named"):
+			with self.assertRaises(SystemExit) as cm:
+				self.m.main(["--resume"])
+			self.assertEqual(cm.exception.code, 1)
+		self.m.main(["-1", "emtest-lib"])
+		self.m.main(["--resume"])
+		self.assertEqual(self.m.unfinished_packages(), [])
+		self.assertEqual(self.installed().get("emtest-http"), "1.0")
 
 	def test_the_merge_modifiers_through_main(self):
 		self.make_deb("emtest-lib", "1.0")
