@@ -4678,6 +4678,69 @@ class TestBuildChangesAreShown(unittest.TestCase):
 		                 "noninteractive")
 
 
+class TestUpdateNotes(unittest.TestCase):
+	"""What an update check left unsaid. On 2026-12-10 three machines said
+    "No outdated packages" with lists 2, 16 and 21 days old and 78 updates
+    each, and one while apt was keeping usbmuxd back."""
+
+	APT = ("Reading package lists...\n"
+	       "The following packages have been kept back:\n"
+	       "  libfoo usbmuxd\n"
+	       "The following packages will be upgraded:\n  bash\n"
+	       "1 upgraded, 0 newly installed, 0 to remove and 5 not upgraded.\n")
+
+	def setUp(self):
+		self.mod = load()
+		self.said = []
+		self.mod.ewarn = self.mod.einfo = self.said.append
+
+		class R:
+			returncode, stdout, stderr = 0, "libfoo\n", ""
+		self.mod.capture = lambda cmd, env=None: R
+		self.be = self.mod.AptBackend()
+		self.be.last_sync = lambda: self.synced
+		self.synced = time.time()
+
+	def notes(self, deep=True, text=""):
+		self.be.left_out = self.mod.kept_back(text)
+		self.mod.update_notes(self.be, deep)
+		return "\n".join(self.said)
+
+	def test_the_lists_are_read(self):
+		self.assertEqual(em.kept_back(self.APT), (["libfoo", "usbmuxd"], 5))
+		self.assertEqual(em.kept_back("0 upgraded, 0 newly installed, 0 to "
+		                              "remove and 0 not upgraded.\n"), ([], 0))
+
+	def test_kept_back_is_named_and_a_hold_marked(self):
+		said = self.notes(text=self.APT)
+		self.assertIn("  usbmuxd\n", said)
+		self.assertIn("libfoo (on hold)", said)
+		self.assertNotIn("take", said.split("way.")[-1])
+
+	def test_without_deep_the_rest_is_counted(self):
+		self.assertIn("3 other installed", self.notes(False, self.APT))
+
+	def test_old_lists_are_said_to_be_old(self):
+		self.synced -= 16 * 86400 + 60
+		self.assertIn("16 day(s) old", self.notes())
+
+	def test_fresh_and_complete_says_nothing(self):
+		self.assertEqual(self.notes(), "")
+		self.synced = None
+		self.assertEqual(self.notes(), "")
+
+	def test_a_set_upgrade_gets_them_and_an_atom_does_not(self):
+		self.synced -= 3 * 86400
+		self.be.resolve = lambda pkgs, **kw: []
+		self.mod.pick_backend = lambda flag, pretend=False: self.be
+		self.mod._pypi_upgrades = lambda be, pkgs, opts, moving: []
+		for argv, want in ((["-puD", "@world"], True), (["-pu", "nano"], False)):
+			self.said.clear()
+			with contextlib.redirect_stdout(io.StringIO()):
+				self.mod.main(argv)
+			self.assertEqual(any("3 day(s)" in s for s in self.said), want)
+
+
 class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 	"""The exact dpkg command sequence the dpkg backend issues.
 
@@ -6830,6 +6893,10 @@ class TestPortageSpellings(unittest.TestCase):
 		class Backend:
 			name = "apt"
 			removals = ()
+			left_out = ([], 0)
+
+			def last_sync(be):
+				return None
 
 			def resolve(be, targets, **kw):
 				self.seen.append((targets, kw))

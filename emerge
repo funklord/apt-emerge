@@ -115,6 +115,7 @@ WORLD     = os.path.join(LIB_DIR, "world")
 DISTFILES = "/var/cache/emerge-dpkg/distfiles"
 BINPKGS   = "/var/cache/emerge-dpkg/binpkgs"      # PKGDIR for -b/-B products
 STATUS    = "/var/lib/dpkg/status"
+APT_LISTS = "/var/lib/apt/lists"                  # its age is --sync's
 # Where -b/-B unpack and build. Portage's own name for it, and a constant for
 # the same reason as the others: it was written inline inside build(), which
 # made the only path the source builder writes to the only one that could not
@@ -4140,6 +4141,14 @@ def depclean_named(inst, names):
 class DpkgBackend:
 	name = "dpkg"
 	exclude, onlydeps = (), False      # the merge options, set by main()
+	left_out = ([], 0)                 # nothing is held back here
+
+	@staticmethod
+	def last_sync():
+		if not os.path.isdir(TREE_DIR):
+			return None
+		return newest_mtime(os.path.join(TREE_DIR, f)
+		                    for f in os.listdir(TREE_DIR))
 
 	def __init__(self, pretend=False):
 		self.pkgs = {}        # name -> best index stanza
@@ -5108,6 +5117,11 @@ class AptBackend:
 	name = "apt"
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	_kept_out = ()                     # `name-` arguments: do not install
+	left_out = ([], 0)                 # kept_back() of the last simulation
+
+	@staticmethod
+	def last_sync():
+		return newest_mtime([APT_LISTS, os.path.join(APT_LISTS, "partial")])
 
 	def __init__(self):
 		self.removals = []     # what the planned merge would take away
@@ -5239,9 +5253,10 @@ class AptBackend:
 	def _simulate(self):
 		"""apt's own plan for self._action: `(stdout, [(name, arch, new,
 		old)])`, the arch as `:i386` or empty."""
-		r = capture(["apt-get", "-s", "-qq",
+		r = capture(["apt-get", "-s",
 		             "-o", "APT::Get::Show-User-Simulation-Note=0"]
-		            + self._action)
+		            + self._action, env=parse_env())
+		self.left_out = kept_back(r.stdout)
 		if r.returncode != 0:
 			raise RuntimeError((r.stderr or r.stdout).strip()
 			                   .replace("E: ", "") + resume_hint())
@@ -8007,6 +8022,9 @@ Options:
                  --update, targets that are already installed and current
                  are re-merged (reinstalled), as in Gentoo. Targets that
                  are not yet installed are installed either way.
+                 After a set's plan come the updates it does not hold: those
+                 kept back, by a hold or by what they would remove, and how
+                 old the package lists are.
 
    --verbose (-v)
                  Expanded display: per-package download sizes and a total.
@@ -8890,14 +8908,69 @@ def _pypi_upgrades(be, pkgs, opts, moving=()):
 	# Last: the planners above start from an empty _src_plan.
 	return out + be.resolve_source_upgrades(dict(moving))
 
+def newest_mtime(paths):
+	"""When the newest of these was written, or None. apt keeps no date of
+    its last update: the files carry the server's, so it is the directories
+    that are asked, which every run writes into."""
+	times = []
+	for path in paths:
+		try:
+			times.append(os.stat(path).st_mtime)
+		except OSError:
+			pass
+	return max(times, default=None)
+
+def kept_back(simulation):
+	"""(names, count) of the upgrades apt found and did not plan: the ones it
+    lists as kept back or phased, and how many it leaves in all. Read from a
+    simulation run in C, without -qq, which drops both."""
+	names, listing = [], False
+	for line in simulation.splitlines():
+		if line.startswith(("The following packages have been kept back",
+		                    "The following upgrades have been deferred")):
+			listing = True
+		elif listing and line.startswith("  "):
+			names += line.split()
+		else:
+			listing = False
+	m = re.search(r"(\d+) not upgraded\.$", simulation, re.M)
+	return sorted(set(names)), int(m[1]) if m else 0
+
+def update_notes(be, deep):
+	"""What "no outdated packages" does not mean, said after a set upgrade's
+    plan. On one day three machines answered it with lists 2, 16 and 21 days
+    old, and had 78 updates each; another had one apt was holding back."""
+	names, left = be.left_out
+	if names:
+		held = {l.split(":")[0] for l in
+		        capture(["apt-mark", "showhold"]).stdout.split()}
+		ewarn(f"{len(names)} update(s) kept back:")
+		for n in names:
+			ewarn(f"  {n}" + (" (on hold)" if n.split(":")[0] in held
+			                  else ""))
+		if not held.issuperset(n.split(":")[0] for n in names):
+			ewarn("Upgrading one by name, `emerge -pu <package>`, shows what "
+			      "stands in its way.")
+	if left > len(names) and not deep and not be.exclude:
+		einfo(f"{left - len(names)} other installed package(s) have updates; "
+		      f"`emerge -uD @world` takes them too.")
+	synced = be.last_sync()
+	days = int((time.time() - synced) // 86400) if synced else 0
+	if days > 0:
+		ewarn(f"The package lists are {days} day(s) old, and newer updates "
+		      f"are not in them. `emerge --sync` fetches them.")
+
 def _finish_merge(be, merges, pkgs, opts):
 	pypi = _pypi_upgrades(be, pkgs, opts, {m[0]: m[1] for m in merges})
 	merges = list(merges) + pypi
 	removals = getattr(be, "removals", [])
+	checking = opts["update"] and any(p.startswith("@") for p in pkgs)
 	if not merges and not removals:
 		einfo("No outdated packages were found on your system."
 		      if any(p.startswith("@") for p in pkgs) else
 		      "Nothing to merge; all targets are already up to date.")
+		if checking:
+			update_notes(be, opts["deep"])
 		return
 	if opts["pretend"] or opts["ask"] or opts["verbose"]:
 		if opts["tree"]:
@@ -8914,6 +8987,9 @@ def _finish_merge(be, merges, pkgs, opts):
 				print_changelogs(be, merges[:len(merges) - len(pypi)])
 			else:
 				ewarn("--changelog needs the apt backend.")
+	if checking:
+		print()
+		update_notes(be, opts["deep"])
 	if not opts["fetchonly"]:
 		show_removals(be, removals, opts, about_to_ask=True)
 	if opts["pretend"]:

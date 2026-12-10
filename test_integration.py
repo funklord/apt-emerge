@@ -1038,6 +1038,18 @@ class AptBackendEndToEnd(Narrated):
 		self.assertEqual(at, {"emtest-app": 0, "emtest-lib": 1,
 		                      "emtest-extra": 1, "emtest-other": 0})
 
+	def test_what_apt_leaves_out_is_known(self):
+		"""Real apt, real hold: the plan is empty of it and says nothing."""
+		self.two_generations()
+		r = self.sh("apt-mark", *self.apt_opts, "hold", "emtest-lib")
+		self.assertEqual(r.returncode, 0, r.stderr)
+		be = self.m.AptBackend()
+		merges = be.resolve(["@world"], update=True, deep=True)
+		self.assertNotIn("emtest-lib", [m[0] for m in merges])
+		self.assertEqual(be.left_out, (["emtest-lib"], 1))
+		be.resolve(["@world"], update=True)
+		self.assertEqual(be.left_out[1], 1)
+
 	def test_exclude_leaves_an_installed_package_alone(self):
 		self.two_generations()
 		before = self.manual()

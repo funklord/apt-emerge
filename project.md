@@ -2777,6 +2777,18 @@ the plan whose *installed* version it conflicts with (`unpack_order()`):
 dpkg refuses it until the other has been unpacked over, and stopped half way
 there.
 
+### "No outdated packages" was said from old lists (2026-12-10)
+
+The first comparison with apt on real machines found the plans equal and
+the answer wrong: ml350g6-01, dl180g6-01 and dl180g6-03 had lists 2, 16 and
+21 days old, two of them reported nothing to do, and after `--sync` each had
+78 updates or more. On the third apt was keeping `usbmuxd` back, which would
+have cost four removals, and emerge ran the simulation with `-qq`, which
+drops that line. `update_notes()` follows every set upgrade now: what is
+kept back and whether by a hold, how many updates `-u` without `-D` leaves,
+and the age of the lists from one day up. Syncing by itself was rejected:
+`-p` writes nothing, and Portage does not either.
+
 ## A green check is not evidence until you know what it checked
 
 The parity lesson above came from diffing two implementations. This one came
