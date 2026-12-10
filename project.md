@@ -564,6 +564,13 @@ truncation problems, so the 15-char audit is clean for KDE/sddm at least. GNOME
 and the greeter entries (`gdm-session-wor`, `lightdm-gtk-gre`) are still
 unverified against a real session.
 
+**Trinity was missed until 2026-12-10.** Only `Xorg` matched on a Trinity
+desktop, so a batch replacing the running `twin`, `ksmserver` and `tdm` was
+listed with no marker at all. Their names were read from the live session:
+all but `tdm` and `kdesktop` run inside `tdeinit`, and each sets its own
+`comm`. An unlisted desktop fails silently: with an X server found, the
+scan counts as having looked.
+
 **Remaining gaps:**
 - The maintained thing is `_SESSION_LEADER_COMMS` (process names), much
   shorter/slower-changing than a library list. An exotic compositor not in it

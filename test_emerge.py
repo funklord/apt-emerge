@@ -9787,6 +9787,15 @@ class TestSessionLeaderComms(unittest.TestCase):
 		                 "an untruncated comm cannot occur; if this ever "
 		                 "matches, the kernel limit assumption is wrong")
 
+	def test_a_trinity_session_is_found(self):
+		"""Only Xorg was recognised on a Trinity desktop, so upgrades of the
+		running window manager and display manager went unmarked."""
+		comms = {"41": "tdm", "42": "ksmserver", "43": "twin",
+		         "44": "kdesktop", "45": "kicker"}
+		self.fake_proc(comms)
+		self.assertEqual(self.mod._find_session_leaders(),
+		                 list(comms.items()))
+
 	def test_an_ordinary_process_is_not_a_leader(self):
 		self.fake_proc({"41": "bash", "42": "sshd"})
 		self.assertEqual(self.mod._find_session_leaders(), [])
