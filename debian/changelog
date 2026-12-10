@@ -1,3 +1,16 @@
+apt-emerge (1.1) unstable; urgency=medium
+
+  * Merges list the packages they remove, and refuse without --ask to
+    remove one that was selected.
+  * --depclean takes package names; --resume, --exclude, --onlydeps,
+    --noreplace, --keep-going, --tree, --config, --changelog, --color and
+    EMERGE_DEFAULT_OPTS are new.
+  * Packages built with -b follow their source's updates.
+  * A set upgrade says what is kept back and how old the lists are.
+  * --version and --info name the build.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 10 Dec 2026 16:13:20 +0100
+
 apt-emerge (1.0) unstable; urgency=medium
 
   * Initial packaging.

@@ -1643,6 +1643,15 @@ pages, and removes the package again. **`lintian` is a gate now, not a
 note.** It ran with `|| true` for as long as nobody had read its output;
 that has been done, and the result is below.
 
+### Telling builds apart
+
+`--version` and `--info` give the version and a build id, git's own name
+for the file's content: `git log --oneline --find-object=<id>` names the
+commit, and nothing for a changed copy. Reported 2026-12-10, when a copy
+from August and that day's both said 1.0. **A build that goes onto a machine
+raises the version** (`VERSION`, `APT_EMERGE_VERSION`, `debian/changelog`),
+or apt takes the old copy for current.
+
 ### What lintian said, the first time anyone looked
 
 The binary package was already clean, and the one tag it emits —

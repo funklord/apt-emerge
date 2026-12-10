@@ -6942,6 +6942,21 @@ class TestPortageSpellings(unittest.TestCase):
 		self.assertEqual(self.mod.AptBackend._build_use().split()[-1],
 		                 "parallel=3")
 
+	def test_color_overrides_both_ways(self):
+		self.resolved("--color=y", "nano")
+		self.assertIn("\033[", self.mod.ARROW)
+		self.assertIn("\033[", self.mod.RED("x"))
+		self.resolved("--color", "n", "nano")
+		self.assertEqual(self.mod.ARROW, ">>>")
+		with self.assertRaises(SystemExit):
+			self.resolved("--color=maybe", "nano")
+
+	@unittest.skipUnless(shutil.which("git"), "needs git")
+	def test_the_build_id_is_gits_name_for_the_file(self):
+		r = subprocess.run(["git", "hash-object", "--no-filters", SCRIPT],
+		                   capture_output=True, text=True)
+		self.assertEqual(self.mod.build_id(), r.stdout[:12])
+
 	def test_a_safety_flag_is_not_dropped_by_a_source_build(self):
 		with self.assertRaises(SystemExit):
 			self.resolved("--no-dep-upgrade", "-b", "nano")
