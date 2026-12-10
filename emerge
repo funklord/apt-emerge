@@ -193,7 +193,11 @@ ARROW  = BGREEN(">>>")
 
 def einfo(m):  print(f"{BGREEN(' * ')}{m}")
 def ewarn(m):  print(f"{YELLOW(' * ')}{m}")
-def eerror(m): print(f"{RED(' * ')}{m}", file=sys.stderr)
+def eerror(m):
+	# stdout is block-buffered when it is not a terminal and stderr is not,
+	# so without this an error lands above the lines that led to it.
+	sys.stdout.flush()
+	print(f"{RED(' * ')}{m}", file=sys.stderr)
 
 def efail(msg):
 	"""A hard failure, in emerge's `!!!` voice.
@@ -204,6 +208,7 @@ def efail(msg):
     into the plan file and left the terminal showing nothing at all. It also
     fed them into `emerge -pv @world | head`, which is the documented way to
     read a long list."""
+	sys.stdout.flush()
 	print(f"{RED('!!!')} {msg}", file=sys.stderr)
 
 
@@ -217,6 +222,55 @@ def need_root():
 	if os.geteuid() != 0:
 		eerror("Superuser access is required... exiting.")
 		sys.exit(1)
+	if __name__ == "__main__":
+		outlive_reader()
+
+
+class _OutlivesReader:
+	"""A stream whose reader may leave: what is written after that is lost
+    rather than fatal."""
+
+	def __init__(self, stream):
+		self._stream = stream
+
+	def __getattr__(self, name):
+		return getattr(self._stream, name)
+
+	def _quietly(self, call, *args):
+		try:
+			call(*args)
+		except BrokenPipeError:
+			# the descriptor itself, so a child that inherits it carries on
+			null = os.open(os.devnull, os.O_WRONLY)
+			os.dup2(null, self._stream.fileno())
+			os.close(null)
+
+	def write(self, text):
+		self._quietly(self._stream.write, text)
+		return len(text)
+
+	def flush(self):
+		self._quietly(self._stream.flush)
+
+
+def outlive_reader():
+	"""Stop dying when the reader of our output does.
+
+    Reading a plan through `head` should end like any Unix tool, which is
+    why SIGPIPE has its default action (see the end of this file). Changing
+    the system is different: quitting `emerge -u @world | less` killed
+    emerge with dpkg half way through, its marks unset and parked config
+    files unannounced. need_root() calls this, since everything that changes
+    the system starts there."""
+	import signal
+	try:
+		signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+	except (AttributeError, ValueError):
+		pass
+	if not isinstance(sys.stdout, _OutlivesReader):
+		sys.stdout = _OutlivesReader(sys.stdout)
+		sys.stderr = _OutlivesReader(sys.stderr)
+
 
 def run(cmd, **kw):
 	return subprocess.run(cmd, text=True, **kw)
@@ -7827,7 +7881,8 @@ Debian notes:
    --changed-use (-U), --quiet (-q), --usepkg (-k),
    --usepkgonly (-K), --getbinpkg (-g), --getbinpkgonly (-G),
    --with-bdeps, --autounmask, --load-average and their relatives.
-   --ask, --verbose, --deep and --buildpkg take y or n, as --ask=n.
+   --ask, --verbose, --deep, --buildpkg and --keep-going take y or n,
+   as --ask=n.
    EMERGE_DEFAULT_OPTS holds options put in front of every command line;
    --ignore-default-opts leaves them out for one run.
 
@@ -7868,7 +7923,8 @@ IGNORED_OPTS = {
 # The ones of ours that Portage lets say no, as `--ask=n` or `--ask n`: the
 # way to take back something EMERGE_DEFAULT_OPTS turned on.
 YES_NO_OPTS = {"--ask": "ask", "--verbose": "verbose", "--deep": "deep",
-               "--buildpkg": "buildpkg", "--keep-going": "keep_going"}
+               "--buildpkg": "buildpkg", "--keep-going": "keep_going",
+               "--deselect": "deselect"}
 
 
 def portage_args(argv):

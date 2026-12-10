@@ -2926,7 +2926,10 @@ to be true for it to fail, and go and make that true.
   at interpreter shutdown — "Exception ignored on flushing sys.stdout" and
   exit status 120. `emerge -pv @world | head` is the normal way to read a
   long list, so `__main__` restores the default handler and it dies quietly
-  like any other Unix tool.
+  like any other Unix tool. **Not once the system is being changed**: then
+  `outlive_reader()`, called by `need_root()`, ignores it, because quitting
+  `emerge -u @world | less` killed emerge with dpkg half way through
+  (exit 141, seen installing exim4 through `head`, 2026-12-10).
 - **`lintian` flags `uses-dpkg-database-directly`**, and it is right that
   parsing `/var/lib/dpkg/status` is unusual. It is deliberate: the dpkg
   backend exists for boxes with no apt, so libapt is not available to it by

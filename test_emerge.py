@@ -5684,6 +5684,38 @@ class TestPipeBehaviour(unittest.TestCase):
 		self.assertNotEqual(rc, 120)
 		self.assertIn(rc, (0, 141, -13))
 
+	def narrate(self, before):
+		"""Run a script that narrates far past a reader that left, and only
+        then finishes its work. True when it got to the end."""
+		code = ("import importlib.machinery, importlib.util, signal, sys\n"
+		        "signal.signal(signal.SIGPIPE, signal.SIG_DFL)\n"
+		        "l = importlib.machinery.SourceFileLoader('m', sys.argv[1])\n"
+		        "m = importlib.util.module_from_spec(\n"
+		        "    importlib.util.spec_from_loader('m', l))\n"
+		        "l.exec_module(m)\n"
+		        f"{before}\n"
+		        "for i in range(20000): m.einfo(f'unpacking {i}')\n"
+		        "m.run(['echo', 'a child writes too'], check=True)\n"
+		        "open(sys.argv[2], 'w').close()\n")
+		with tempfile.TemporaryDirectory() as d:
+			done = os.path.join(d, "done")
+			head = subprocess.Popen(["head", "-1"], stdin=subprocess.PIPE,
+			                        stdout=subprocess.DEVNULL)
+			proc = subprocess.Popen([sys.executable, "-c", code, SCRIPT, done],
+			                        stdout=head.stdin,
+			                        stderr=subprocess.PIPE, text=True)
+			head.stdin.close()
+			_, err = proc.communicate(timeout=60)
+			head.wait()
+			return os.path.exists(done), proc.returncode, err
+
+	def test_a_merge_outlives_the_reader_of_its_output(self):
+		"""`emerge -u @world | less`, and q: it died by SIGPIPE with dpkg
+        half way through. Seen against the real archive, as exit 141."""
+		self.assertEqual(self.narrate("m.outlive_reader()"), (True, 0, ""))
+		with self.subTest("and without it the same script does die"):
+			self.assertFalse(self.narrate("pass")[0])
+
 	def test_a_full_read_is_unaffected(self):
 		"""The fix must not change the ordinary case."""
 		r = subprocess.run([sys.executable, SCRIPT, "--help"],
