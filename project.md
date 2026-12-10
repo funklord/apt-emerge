@@ -1662,9 +1662,13 @@ that has been done, and the result is below.
 `--version` and `--info` give the version and a build id, git's own name
 for the file's content: `git log --oneline --find-object=<id>` names the
 commit, and nothing for a changed copy. Reported 2026-12-10, when a copy
-from August and that day's both said 1.0. **A build that goes onto a machine
-raises the version** (`VERSION`, `APT_EMERGE_VERSION`, `debian/changelog`),
-or apt takes the old copy for current.
+from August and that day's both said 1.0. **The version is the holder's to
+raise, and a build going onto a machine is no reason to** (holder,
+2026-12-10, after 1.1 was chosen without asking): it stands still
+until the program is mature, and the build id tells copies apart. The same
+version is installed by naming the file, with `--reinstall`. 1.02 follows
+1.1 because dpkg compares the parts as numbers, so it reads as 1.2; by the
+same reading 1.01 equals 1.1.
 
 ### What lintian said, the first time anyone looked
 

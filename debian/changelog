@@ -1,3 +1,10 @@
+apt-emerge (1.02) unstable; urgency=medium
+
+  * An upgrade touching a running Trinity desktop is marked as one.
+  * The dpkg backend keeps a package on hold.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 10 Dec 2026 22:35:16 +0100
+
 apt-emerge (1.1) unstable; urgency=medium
 
   * Merges list the packages they remove, and refuse without --ask to
