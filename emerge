@@ -75,6 +75,7 @@ import contextlib
 import difflib
 import email.utils
 import fcntl
+import fnmatch
 import functools
 import gzip
 import hashlib
@@ -3891,6 +3892,22 @@ class Verifier:
 # dpkg backend
 # ---------------------------------------------------------------------------
 
+def excluded(name, patterns):
+	"""Whether --exclude names this package, literally or with a wildcard."""
+	return any(fnmatch.fnmatchcase(name, p) for p in patterns)
+
+def refuse_excluded(patterns, merges, removals=()):
+	"""Raise where a finished plan moves what --exclude named. Checked on the
+    plan, because asking a resolver to leave a package alone is not proof
+    that it did."""
+	moved = sorted({m[0] for m in list(merges) + list(removals)
+	                if excluded(m[0], patterns)})
+	if moved:
+		raise RuntimeError(
+		    f"--exclude: this cannot be done without touching "
+		    f"{', '.join(moved)}. Leave out what needs it as well, or allow "
+		    f"it.")
+
 def needed_by(inst, victims):
 	"""{victim: [installed packages that need it]}, for removing all of
     `victims` at once. A package is needed when a Depends or Pre-Depends of
@@ -3943,6 +3960,7 @@ def depclean_named(inst, names):
 
 class DpkgBackend:
 	name = "dpkg"
+	exclude, onlydeps = (), False      # the merge options, set by main()
 
 	def __init__(self, pretend=False):
 		self.pkgs = {}        # name -> best index stanza
@@ -4324,11 +4342,24 @@ class DpkgBackend:
 			# full dependency closure of the sets (Gentoo -uD @world)
 			worklist = atoms + sorted(self._dep_closure(inst, set(set_members)))
 
+		if self.exclude:
+			worklist = [n for n in worklist if not excluded(n, self.exclude)]
+			atoms = [a for a in atoms if a in worklist]
+			self._atoms = list(atoms)
 		if no_dep_upgrade:
-			return self._resolve_no_upgrade(worklist, atoms, inst, iprov,
-			                                update, allow)
-		return self._resolve_inner(worklist, atoms, inst, iprov, update,
-		                           pins={})
+			merges = self._resolve_no_upgrade(worklist, atoms, inst, iprov,
+			                                  update, allow)
+		else:
+			merges = self._resolve_inner(worklist, atoms, inst, iprov, update,
+			                             pins={})
+		if self.onlydeps:
+			# The targets go, their dependencies stay, and nobody is recorded.
+			self._atoms = []
+			self._plan = [st for st in self._plan
+			              if st["Package"] not in worklist]
+			merges = [m for m in merges if m[0] not in worklist]
+		refuse_excluded(self.exclude, merges)
+		return merges
 
 	def _resolve_inner(self, worklist, atoms, inst, iprov, update, pins):
 		"""Core resolver. `pins` maps name -> chosen stanza, overriding the
@@ -4662,6 +4693,18 @@ class DpkgBackend:
 		print(f"\n{ARROW} {BGREEN('Auto-cleaning packages...')}")
 		einfo("GNU info directory index is up-to-date.")
 
+	def select(self, names, pretend):
+		"""Add installed names to the world file: --noreplace on a package
+		already here."""
+		new = [n for n in names if n not in self._read_world()]
+		if new and not pretend:
+			need_root()
+			with world_lock():
+				self._write_world(self._read_world() | set(new))
+		for n in new:
+			print(f"{ARROW} {'Would record' if pretend else 'Recording'} "
+			      f'{BGREEN(n)} in "world" favorites file')
+
 	def deselect(self, names, pretend):
 		"""Drop names from @selected without unmerging anything.
 
@@ -4796,6 +4839,8 @@ def apt_removals(simulation, version_of):
 
 class AptBackend:
 	name = "apt"
+	exclude, onlydeps = (), False      # the merge options, set by main()
+	_kept_out = ()                     # `name-` arguments: do not install
 
 	def __init__(self):
 		self.removals = []     # what the planned merge would take away
@@ -4877,24 +4922,30 @@ class AptBackend:
 		self._merges = merges
 		return merges
 
-	def resolve(self, targets, update=False, deep=False,
-	            no_dep_upgrade=False, allow=None):
-		atoms, members, had_world = self.expand_sets(targets)
-		self._atoms = list(atoms)          # only these are world candidates
-		if no_dep_upgrade:
-			self._resolve_no_upgrade(atoms, members, update, allow)
-		elif had_world and update and deep:
-			# emerge -uD @world: the full-tree upgrade apt's solver owns.
-			# Atoms still have to be carried: `emerge -uD @world foo` asks
-			# for foo as well, and dist-upgrade takes package arguments.
-			self._action = ["dist-upgrade"] + atoms
-		elif update:
-			# -u: upgrade if outdated, install if missing, never reinstall
-			# current versions -- exactly apt-get install's semantics
-			self._action = ["install"] + atoms + members
-		else:
-			# no -u: re-merge like Gentoo (reinstall current versions too)
-			self._action = ["install", "--reinstall"] + atoms + members
+	def _hold_excluded(self):
+		"""apt arguments that leave what --exclude names as it is, for this
+		one run: the installed version for what is installed, and `name-`,
+		do not install, for what is not. Never a hold (hard rule 3)."""
+		if not self.exclude:
+			return []
+		inst = installed_state()
+		native = native_arch("all")
+		held = []
+		for name, st in inst.items():
+			if not excluded(name, self.exclude):
+				continue
+			for arch in MULTIARCH_INSTANCES.get(name) or \
+			        [st.get("Architecture", "all")]:
+				at = "" if arch in (native, "all") else ":" + arch
+				held.append(f"{name}{at}={st['Version']}")
+		self._kept_out = [p + "-" for p in self.exclude
+		                  if not re.search(r"[*?\[]", p) and p not in inst
+		                  and self._candidate(p)]
+		return held + self._kept_out
+
+	def _simulate(self):
+		"""apt's own plan for self._action: `(stdout, [(name, arch, new,
+		old)])`, the arch as `:i386` or empty."""
 		r = capture(["apt-get", "-s", "-qq",
 		             "-o", "APT::Get::Show-User-Simulation-Note=0"]
 		            + self._action)
@@ -4903,19 +4954,62 @@ class AptBackend:
 			                   .replace("E: ", ""))
 		raw = []
 		for line in r.stdout.splitlines():
-			m = re.match(r"^Inst ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])? \((\S+) ", line)
+			m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ",
+			             line)
 			if m:
-				name, old, new = m.group(1), m.group(2), m.group(3)
+				name, arch, old, new = m.groups()
 				if old is None:
 					old = self._installed_version(name)
-				raw.append((name, new, old))
+				raw.append((name, arch or "", new, old))
+		return r.stdout, raw
+
+	def resolve(self, targets, update=False, deep=False,
+	            no_dep_upgrade=False, allow=None):
+		atoms, members, had_world = self.expand_sets(targets)
+		if self.exclude:
+			atoms = [a for a in atoms
+			         if not excluded(a.split("=")[0], self.exclude)]
+			members = [m for m in members if not excluded(m, self.exclude)]
+		self._atoms = list(atoms)          # only these are world candidates
+		if no_dep_upgrade:
+			self._resolve_no_upgrade(atoms, members, update, allow)
+		elif had_world and update and deep:
+			# emerge -uD @world: the full-tree upgrade apt's solver owns.
+			# Atoms still have to be carried: `emerge -uD @world foo` asks
+			# for foo as well, and dist-upgrade takes package arguments.
+			self._action = ["dist-upgrade"] + atoms + self._hold_excluded()
+		elif update:
+			# -u: upgrade if outdated, install if missing, never reinstall
+			# current versions -- exactly apt-get install's semantics
+			self._action = (["install"] + atoms + members
+			                + self._hold_excluded())
+		else:
+			# no -u: re-merge like Gentoo (reinstall current versions too).
+			# Nothing is held here: --reinstall would reinstall what is held.
+			self._action = ["install", "--reinstall"] + atoms + members
+		stdout, raw = self._simulate()
+		if self.onlydeps:
+			# What apt would bring in for the targets, less the targets:
+			# asked for by name, so it is simulated again, and recorded by
+			# nobody, so --depclean takes it when its user never arrives.
+			named = {a.split("=")[0] for a in atoms} | set(members)
+			self._atoms = []
+			self._action = ["install"] + [
+			    f"{n}{arch}={new}" for n, arch, new, _ in raw
+			    if n not in named]
+			if len(self._action) == 1:
+				self.removals = []
+				return []
+			stdout, raw = self._simulate()
 		# apt removes what conflicts with the targets, and merge() runs it
 		# with -y, so this is the only place anybody can be told: `emerge -a
 		# postfix` listed postfix, asked, and took exim4 away unmentioned.
-		self.removals = apt_removals(r.stdout, self._installed_version)
-		sizes = self._sizes([n for n, _, _ in raw])
+		self.removals = apt_removals(stdout, self._installed_version)
+		sizes = self._sizes([n for n, *_ in raw])
 		merges = [(n, new, old, sizes.get(n, 0), "ebuild", "")
-		          for n, new, old in raw]
+		          for n, _, new, old in raw]
+		if self.exclude:
+			refuse_excluded(self.exclude, merges, self.removals)
 		if no_dep_upgrade:
 			# The solver cleared its own plan, but this simulation is what apt
 			# will really do, and pinning the packages we chose leaves it free
@@ -5211,67 +5305,33 @@ class AptBackend:
 		need_root()
 		os.makedirs(BINPKGS, exist_ok=True)
 		use = self._build_use()
-		installed = []
+		installed, failed, stopped = [], [], None
 		# snapshot before anything is installed, for the mark fix-up below
 		was_manual = self._manual_set()
 		env = {**os.environ, "DEB_BUILD_OPTIONS": use,
 		       "DEBIAN_FRONTEND": "noninteractive"}
-		pypi_plan = getattr(self, "_pypi_plan", [])
-		cargo_plan = getattr(self, "_cargo_plan", [])
-		npm_plan = getattr(self, "_npm_plan", [])
-		gem_plan = getattr(self, "_gem_plan", [])
 		self._pypi_also_installed = []
-		registry = (len(pypi_plan) + len(cargo_plan) + len(npm_plan)
-		            + len(gem_plan))
-		total = registry + len(self._src_plan)
-		for i, entry in enumerate(pypi_plan, 1):
-			if self._build_pypi(entry, env, use, opts, i, total):
-				installed.append(entry[0])
-		for i, entry in enumerate(cargo_plan, len(pypi_plan) + 1):
-			if self._build_cargo(entry, env, use, opts, i, total):
-				installed.append(entry[0])
-		for i, entry in enumerate(npm_plan,
-		                          len(pypi_plan) + len(cargo_plan) + 1):
-			if self._build_npm(entry, env, use, opts, i, total):
-				installed.append(entry[0])
-		for i, entry in enumerate(gem_plan, registry - len(gem_plan) + 1):
-			if self._build_gem(entry, env, use, opts, i, total):
-				installed.append(entry[0])
-		for i, (atom, srcver, newver) in enumerate(self._src_plan,
-		                                           registry + 1):
-			pv = f"{atom}-{newver}"
-			print(f"\n{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
-			einfo(f"Installing build dependencies for {atom} "
-			      f"(oneshot: --depclean removes them again)...")
-			self._apt_change([*BUILD_DEP_AUTO, "build-dep", atom], opts,
-			                 f"build-dep failed for {atom}")
-			portage_dir = os.path.join(PORTAGE_TMPDIR, f"{atom}-{srcver}")
-			workdir = os.path.join(portage_dir, "work")
-			shutil.rmtree(portage_dir, ignore_errors=True)
-			os.makedirs(workdir)
-			print(f"{ARROW} Unpacking source...")
-			r = run(["apt-get", "source", atom], cwd=workdir,
-			        capture_output=True)
-			if r.returncode != 0:
-				print(r.stderr, file=sys.stderr)
-				efail(f"fetching source failed for {atom}")
-				sys.exit(1)
-			srcdir = next((os.path.join(workdir, d)
-			               for d in sorted(os.listdir(workdir))
-			               if os.path.isdir(os.path.join(workdir, d))), None)
-			if srcdir is None:
-				efail(f"apt-get source produced no source directory "
-				      f"for {atom}")
-				sys.exit(1)
-			print(f"{ARROW} Source unpacked in {srcdir}")
+		steps = [(step, entry) for step, plan in (
+		             (self._build_pypi, getattr(self, "_pypi_plan", [])),
+		             (self._build_cargo, getattr(self, "_cargo_plan", [])),
+		             (self._build_npm, getattr(self, "_npm_plan", [])),
+		             (self._build_gem, getattr(self, "_gem_plan", [])),
+		             (self._build_source, self._src_plan)) for entry in plan]
+		for i, (step, entry) in enumerate(steps, 1):
 			try:
-				self._bump_changelog(srcdir, newver)
-			except (RuntimeError, OSError) as e:
-				efail(e)
-				sys.exit(1)
-			if self._compile_and_merge(atom, newver, srcdir, workdir, env,
-			                           use, opts, pv, i, total):
-				installed.append(atom)
+				if step(entry, env, use, opts, i, len(steps)):
+					installed.append(entry[0])
+			except SystemExit as e:
+				failed.append(entry[0])
+				if not opts.get("keep_going"):
+					stopped = e
+					break
+			except KeyboardInterrupt as e:
+				stopped = e
+				break
+		# Whatever the outcome, as in merge(): a build that failed half way
+		# used to leave what it had installed marked manual, in @world for
+		# ever, and its conffiles without an ancestor.
 		print()
 		installed += self._pypi_also_installed
 		if installed:
@@ -5283,6 +5343,72 @@ class AptBackend:
 		if installed:
 			archive_settled(conf, installed)
 		pending_notice(conf)
+		if failed:
+			skipped = len(steps) - i
+			efail(f"failed to build: {', '.join(failed)}"
+			      + (f"; {skipped} package(s) after it not attempted"
+			         if stopped and skipped else ""))
+		if stopped:
+			raise stopped
+		if failed:
+			sys.exit(1)
+
+	def _build_source(self, entry, env, use, opts, i, total):
+		"""Build one of the archive's own source packages."""
+		atom, srcver, newver = entry
+		pv = f"{atom}-{newver}"
+		print(f"\n{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
+		einfo(f"Installing build dependencies for {atom} "
+		      f"(oneshot: --depclean removes them again)...")
+		self._apt_change([*BUILD_DEP_AUTO, "build-dep", atom], opts,
+		                 f"build-dep failed for {atom}")
+		portage_dir = os.path.join(PORTAGE_TMPDIR, f"{atom}-{srcver}")
+		workdir = os.path.join(portage_dir, "work")
+		shutil.rmtree(portage_dir, ignore_errors=True)
+		os.makedirs(workdir)
+		print(f"{ARROW} Unpacking source...")
+		r = run(["apt-get", "source", atom], cwd=workdir,
+		        capture_output=True)
+		if r.returncode != 0:
+			print(r.stderr, file=sys.stderr)
+			efail(f"fetching source failed for {atom}")
+			sys.exit(1)
+		srcdir = next((os.path.join(workdir, d)
+		               for d in sorted(os.listdir(workdir))
+		               if os.path.isdir(os.path.join(workdir, d))), None)
+		if srcdir is None:
+			efail(f"apt-get source produced no source directory "
+			      f"for {atom}")
+			sys.exit(1)
+		print(f"{ARROW} Source unpacked in {srcdir}")
+		try:
+			self._bump_changelog(srcdir, newver)
+		except (RuntimeError, OSError) as e:
+			efail(e)
+			sys.exit(1)
+		return self._compile_and_merge(atom, newver, srcdir, workdir, env,
+		                               use, opts, pv, i, total)
+
+	def fetch_sources(self):
+		"""-f with -b: the archive's source packages into DISTFILES, checked
+		by apt, and nothing built. A registry build fetches as it builds --
+		its dependencies are known only once the source is unpacked -- so
+		there is no fetch to do apart from it."""
+		need_root()
+		registry = [entry[0] for plan in ("_pypi_plan", "_cargo_plan",
+		                                  "_npm_plan", "_gem_plan")
+		            for entry in getattr(self, plan, [])]
+		if registry:
+			eerror("--fetchonly cannot fetch what a registry build needs "
+			       f"without building it: {', '.join(registry)}")
+			sys.exit(1)
+		os.makedirs(DISTFILES, exist_ok=True)
+		rc = run(["apt-get", "source", "--download-only"]
+		         + [atom for atom, *_ in self._src_plan],
+		         cwd=DISTFILES).returncode
+		if rc == 0:
+			einfo(f"Fetch complete: {DISTFILES}")
+		sys.exit(rc)
 
 	def _apt_change(self, args, opts, failure):
 		"""`apt-get -y args` in the middle of a build, whose output is
@@ -5365,7 +5491,8 @@ class AptBackend:
 		self._src_plan, self._pypi_plan = [], []
 		if not installed:
 			return []
-		roots = pypi_upgrade_roots(installed)
+		roots = [r for r in pypi_upgrade_roots(installed)
+		         if not excluded(r[0], self.exclude)]
 		if not roots:
 			return []
 		self._pypi_plan = pypi_closure(roots, self._installed_version,
@@ -5562,6 +5689,8 @@ class AptBackend:
 			    or not parts[3] or parts[0].endswith("-dbgsym")):
 				continue
 			package, have, gem = parts[0], parts[1], parts[3]
+			if excluded(package, self.exclude):
+				continue
 			ruby = ruby or self._ruby_version()
 			try:
 				entry = (package, gem) + gem_choose(gem, ruby)
@@ -5579,6 +5708,8 @@ class AptBackend:
 		self._npm_plan = []
 		node = None
 		for package, have in self._registry_installed("npm-*"):
+			if excluded(package, self.exclude):
+				continue
 			try:
 				name = npm_registry_name(package)
 			except ValueError:
@@ -5614,6 +5745,8 @@ class AptBackend:
 		self._cargo_plan = []
 		rustc = None
 		for package, have in self._registry_installed("cargo-*"):
+			if excluded(package, self.exclude):
+				continue
 			rustc = rustc or self._candidate("rustc")
 			try:
 				entry = (package,) + cargo_choose(package[len("cargo-"):], rustc)
@@ -5764,7 +5897,7 @@ class AptBackend:
         what @selected is on this backend, so these are the names whose marks
         may need correcting afterwards."""
 		return [a.split("=")[0] for a in (self._action or [])[1:]
-		        if not a.startswith("-")]
+		        if not a.startswith("-") and a not in self._kept_out]
 
 	def _apply_marks(self, before, oneshot, named=None):
 		"""Correct apt's manual-install marks after a merge.
@@ -5805,6 +5938,22 @@ class AptBackend:
 		else:
 			print(f"{ARROW} Not recording targets in \"world\" "
 			      f"favorites file (--oneshot)")
+
+	def select(self, names, pretend):
+		"""Mark installed names manual, which is @selected here: --noreplace
+		on a package already here."""
+		manual = self._manual_set()
+		new = [n for n in names if n not in manual]
+		if new and not pretend:
+			need_root()
+			r = capture(["apt-mark", "manual"] + new)
+			if r.returncode != 0:
+				eerror((r.stderr or r.stdout).strip())
+				sys.exit(1)
+		for n in new:
+			print(f"{ARROW} {'Would record' if pretend else 'Recording'} "
+			      f'{BGREEN(n)} in "world" favorites file '
+			      f"(apt manual-install marks)")
 
 	def deselect(self, names, pretend):
 		"""Drop names from @selected without removing anything.
@@ -7404,6 +7553,31 @@ Options:
                  dependencies). On the dpkg backend downloads land in
                  {DISTFILES} and are verified
                  against the index's SHA256.
+                 With -b, the source packages are fetched there and nothing is
+                 built.
+
+   --noreplace (-n)
+                 Leave packages that are already installed as they are,
+                 rather than re-merging them. One named on the command line
+                 still joins @selected, so `emerge -n foo` is how to keep
+                 something that came in as a dependency.
+
+   --onlydeps (-o)
+                 Merge what the packages need, and not the packages. Nothing
+                 is recorded in @selected, so --depclean takes it all again
+                 unless something arrives that needs it.
+
+   --exclude <pkg[ pkg...]>
+                 Leave these packages out of a merge: neither installed,
+                 upgraded nor removed. Wildcards work (`--exclude 'linux-*'`)
+                 and the option may be repeated. It holds for this run only
+                 and pins nothing. A merge that cannot be done without one
+                 of them is refused. With --depclean, keep them and whatever
+                 they need.
+
+   --keep-going  When one of several source builds fails, go on with the
+                 rest. The failures are listed at the end and the exit
+                 status is still 1.
 
    --no-dep-upgrade
                  Choose, for each target, the newest available version
@@ -7513,12 +7687,14 @@ LONG_FLAGS = {"--ask": "a", "--verbose": "v", "--pretend": "p", "--update": "u",
               "--deep": "D", "--search": "s",
               "--searchdesc": "S", "--unmerge": "C", "--fetchonly": "f",
               "--oneshot": "1", "--deselect": "W", "--depclean": "c",
-              "--buildpkg": "b", "--buildpkgonly": "B"}
+              "--buildpkg": "b", "--buildpkgonly": "B",
+              "--noreplace": "n", "--onlydeps": "o"}
 
 FLAG_OPTS = {"a": "ask", "v": "verbose", "p": "pretend", "u": "update",
              "D": "deep", "s": "search", "S": "searchdesc", "C": "unmerge",
              "f": "fetchonly", "1": "oneshot", "c": "depclean",
-             "W": "deselect", "b": "buildpkg", "B": "buildpkgonly"}
+             "W": "deselect", "b": "buildpkg", "B": "buildpkgonly",
+             "n": "noreplace", "o": "onlydeps"}
 
 # Options Portage users type every day that ask for what already happens here
 # (repository packages are binary: -k, -g) or for something Debian has no
@@ -7537,7 +7713,8 @@ IGNORED_OPTS = {
     "--autounmask-backtrack", "--ignore-default-opts"}
 # The ones of ours that Portage lets say no, as `--ask=n` or `--ask n`: the
 # way to take back something EMERGE_DEFAULT_OPTS turned on.
-YES_NO_OPTS = {"--ask", "--verbose", "--deep", "--buildpkg"}
+YES_NO_OPTS = {"--ask": "ask", "--verbose": "verbose", "--deep": "deep",
+               "--buildpkg": "buildpkg", "--keep-going": "keep_going"}
 
 
 def portage_args(argv):
@@ -7558,7 +7735,7 @@ def portage_args(argv):
 			if not value and not eq and (following or "").isdigit():
 				value = rest.pop(0)
 			out.append(f"--jobs={value}")
-		elif arg == "--backtrack":
+		elif arg in ("--backtrack", "--exclude"):
 			out.append(f"{arg}={following or ''}")
 			del rest[:1]
 		elif name in IGNORED_OPTS:
@@ -7780,7 +7957,8 @@ def main(argv):
 	                           "fetchonly", "oneshot", "search", "searchdesc",
 	                           "unmerge", "depclean", "deselect", "sync",
 	                           "buildpkg", "buildpkgonly", "dispatch",
-	                           "no_dep_upgrade", "no_verify")}
+	                           "no_dep_upgrade", "no_verify", "noreplace",
+	                           "onlydeps", "keep_going")}
 	pkgs, backend_flag = [], None
 	# Read --backend= before the loop, not during it. `--info` and `-V`
 	# answer and return from inside the loop, so with the flag read in
@@ -7813,7 +7991,16 @@ def main(argv):
 		if arg == "--sync":
 			opts["sync"] = True; continue
 		if arg.endswith("=n") and arg[:-2] in YES_NO_OPTS:
-			opts[FLAG_OPTS[LONG_FLAGS[arg[:-2]]]] = False; continue
+			opts[YES_NO_OPTS[arg[:-2]]] = False; continue
+		if arg == "--keep-going":
+			opts["keep_going"] = True; continue
+		if arg.startswith("--exclude="):
+			val = arg.split("=", 1)[1]
+			if not val or val.startswith("-"):
+				eerror("--exclude requires package names."); sys.exit(1)
+			opts["exclude"] = opts.get("exclude", []) + [
+			    p.rpartition("/")[2] for p in re.split(r"[,\s]+", val) if p]
+			continue
 		if arg.startswith("--jobs="):
 			val = arg.split("=", 1)[1]
 			if val and (not val.isdigit() or int(val) == 0):
@@ -7939,6 +8126,12 @@ def main(argv):
 		dispatch_conf(opts); return
 
 	be = pick_backend(backend_flag, pretend=opts["pretend"])
+	be.exclude = opts.get("exclude", [])
+	be.onlydeps = opts["onlydeps"]
+	if be.onlydeps and (opts["buildpkg"] or opts["buildpkgonly"]):
+		eerror("--onlydeps with a source build is `apt-get build-dep`; "
+		       "run that.")
+		sys.exit(1)
 
 	if opts["sync"]:
 		# the apt backend's sync is apt-get update, which verifies on its own
@@ -7989,6 +8182,13 @@ def main(argv):
 		else:
 			removals = be.depclean_candidates()
 			calc_deps_done()
+			if any(excluded(n, be.exclude) for n, _ in removals):
+				# what is kept keeps what it needs, so this is the named
+				# form over the rest of the list
+				names, _ = depclean_named(installed_state(), [
+				    n for n, _ in removals if not excluded(n, be.exclude)])
+				removals = [r for r in removals if r[0] in names]
+				be._depclean = False
 		for name, users in kept.items():
 			if opts["verbose"]:
 				print(f"\n  {BGREEN(name + '-' + inst[name]['Version'])} "
@@ -8035,6 +8235,20 @@ def main(argv):
 			print("\nQuitting."); sys.exit(1)
 		be.unmerge(removals); return
 
+	if opts["noreplace"] and not opts["update"] and pkgs:
+		# What is installed stays as it is; a named one still becomes
+		# @selected, which is how Portage documents adding to the world
+		# file without a rebuild. Every member of a set here is installed.
+		inst = installed_state()
+		have = [p for p in pkgs if p in inst]
+		pkgs = [p for p in pkgs if p not in inst and not p.startswith("@")]
+		if have and not (opts["oneshot"] or opts["fetchonly"]
+		                 or be.onlydeps):
+			be.select(have, opts["pretend"])
+		if not pkgs:
+			einfo("Nothing to merge; all targets are already installed.")
+			return
+
 	# source builds (-b / -B): apt backend only, by design
 	if opts["buildpkg"] or opts["buildpkgonly"]:
 		if be.name != "apt":
@@ -8065,6 +8279,8 @@ def main(argv):
 			return
 		if opts["ask"] and not ask_continue():
 			print("\nQuitting."); sys.exit(1)
+		if opts["fetchonly"]:
+			be.fetch_sources()
 		be.build(opts)
 		return
 
@@ -8136,7 +8352,10 @@ def _pypi_upgrades(be, pkgs, opts):
 	cannot see newer releases of (project.md, item 9). An index that cannot
 	be reached costs a warning, never the archive's own upgrade."""
 	if not (opts["update"] and be.name == "apt"
-	        and any(p.startswith("@") for p in pkgs)):
+	        and any(p.startswith("@") for p in pkgs)) or be.onlydeps:
+		return []
+	if opts["fetchonly"]:
+		# These fetch as they build, and -f used to build and install them.
 		return []
 	out = []
 	try:
@@ -8176,11 +8395,19 @@ def _finish_merge(be, merges, pkgs, opts):
 	if opts["ask"] and not ask_continue():
 		print("\nQuitting."); sys.exit(1)
 	archive = merges[:len(merges) - len(pypi)]
+	failure = None
 	if archive or removals:
-		be.merge(archive, pkgs, opts)
+		try:
+			be.merge(archive, pkgs, opts)
+		except SystemExit as e:
+			if not (pypi and opts["keep_going"]) or opts["fetchonly"]:
+				raise
+			failure = e
 	if pypi:
 		be._atoms = []                  # an upgrade adds nothing to @world
 		be.build(dict(opts, buildpkgonly=False))
+	if failure:
+		raise failure
 
 if __name__ == "__main__":
 	# Die on a closed pipe the way every other Unix tool does. Python

@@ -233,6 +233,32 @@ is the full system upgrade, and on the apt backend it maps to
 .TP
 .BR --fetchonly ", " -f
 Fetch everything the merge would need, but do not install it.
+With
+.B -b
+the source packages are fetched, into
+.IR /var/cache/emerge-dpkg/distfiles ,
+and nothing is built.
+.TP
+.BR --noreplace ", " -n
+Leave packages that are already installed as they are rather than re-merging
+them. One named on the command line still joins
+.BR @selected ,
+so this is how to keep something that came in as a dependency.
+.TP
+.BR --onlydeps ", " -o
+Merge what the packages need, and not the packages. Nothing is recorded in
+.BR @selected .
+.TP
+.BI --exclude " pkg\fR [\fP pkg ...\fR]\fP"
+Leave these packages out of a merge: neither installed, upgraded nor removed.
+Wildcards work, and the option may be repeated. It holds for this run only and
+pins nothing; a merge that cannot be done without one of them is refused. With
+.BR --depclean ,
+keep them and whatever they need.
+.TP
+.B --keep-going
+When one of several source builds fails, go on with the rest. The failures
+are listed at the end and the exit status is still 1.
 .TP
 .B --no-dep-upgrade
 Install without

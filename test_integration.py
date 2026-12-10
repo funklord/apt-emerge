@@ -705,13 +705,17 @@ class AptBackendEndToEnd(Narrated):
 		            os.path.join(self.repo, f"{name}_{version}_all.deb"))
 		self.assertEqual(r.returncode, 0, r.stderr)
 
-	def publish(self):
-		r = self.sh("dpkg-scanpackages", ".", "/dev/null", cwd=self.repo)
+	def publish(self, *flags):
+		r = self.sh("dpkg-scanpackages", *flags, ".", "/dev/null",
+		            cwd=self.repo)
 		self.assertEqual(r.returncode, 0, r.stderr)
 		with open(os.path.join(self.repo, "Packages"), "w") as f:
 			f.write(r.stdout)
 		self.assertEqual(
 		    self.sh("apt-get", *self.apt_opts, "update").returncode, 0)
+
+	def publish_all_versions(self):
+		self.publish("--multiversion")
 
 	def load(self):
 		loader = importlib.machinery.SourceFileLoader("emerge_apt_itest",
@@ -881,6 +885,93 @@ class AptBackendEndToEnd(Narrated):
 			# .deb there and was about to report a bug that is not there.
 			self.assertTrue(any("-d" in cmd for cmd in seen),
 			                f"no download-only invocation among {seen}")
+
+	def emerge(self, *argv):
+		"""Through main(), the way a user runs it."""
+		self.m.pick_backend = lambda flag, pretend=False: self.m.AptBackend()
+		self.m.main(list(argv))
+
+	def two_generations(self):
+		"""emtest-app needs emtest-lib; 1.0 of both and of emtest-other are
+        installed and 2.0 published, the new app pulling in emtest-extra."""
+		self.make_deb("emtest-lib", "1.0")
+		self.make_deb("emtest-app", "1.0", depends="emtest-lib")
+		self.make_deb("emtest-other", "1.0")
+		self.publish()
+		self.m = self.load()
+		self.merge(["emtest-app", "emtest-other"])
+		self.make_deb("emtest-extra", "1.0")
+		self.make_deb("emtest-lib", "2.0")
+		self.make_deb("emtest-app", "2.0", depends="emtest-lib, emtest-extra")
+		self.make_deb("emtest-other", "2.0")
+		self.publish()
+
+	def test_exclude_leaves_an_installed_package_alone(self):
+		self.two_generations()
+		before = self.manual()
+		self.emerge("-uD", "--exclude", "emtest-li*", "@world")
+		self.assertEqual(self.installed(), {
+		    "emtest-lib": "1.0", "emtest-app": "2.0", "emtest-other": "2.0",
+		    "emtest-extra": "1.0"})
+		with self.subTest("and holding it did not select it"):
+			self.assertEqual(self.manual(), before)
+		self.emerge("-uD", "@world")
+		with self.subTest("nothing is left pinned for the next run"):
+			self.assertEqual(self.installed()["emtest-lib"], "2.0")
+
+	def test_exclude_that_cannot_be_kept_is_refused(self):
+		"""The old app needs no emtest-extra and the new one does, so either
+        app stays back or the run stops; extra must never arrive."""
+		self.two_generations()
+		self.emerge("-uD", "--exclude=emtest-extra", "@world")
+		self.assertEqual(self.installed(), {
+		    "emtest-lib": "2.0", "emtest-app": "1.0", "emtest-other": "2.0"})
+		self.make_deb("emtest-needy", "1.0", depends="emtest-extra")
+		self.publish()
+		with self.assertRaises(SystemExit):
+			self.emerge("--exclude=emtest-extra", "emtest-needy")
+		self.assertNotIn("emtest-needy", self.installed())
+
+	def test_onlydeps_brings_the_dependencies_and_records_nobody(self):
+		self.make_deb("emtest-deep", "1.0")
+		self.make_deb("emtest-lib", "1.0", depends="emtest-deep")
+		self.make_deb("emtest-app", "1.0", depends="emtest-lib")
+		self.publish()
+		self.m = self.load()
+		self.emerge("--onlydeps", "emtest-app")
+		self.assertEqual(set(self.installed()), {"emtest-lib", "emtest-deep"})
+		self.assertEqual(self.manual(), set())
+		self.emerge("-o", "emtest-app")
+		self.assertEqual(set(self.installed()), {"emtest-lib", "emtest-deep"})
+
+	def test_noreplace_selects_what_is_here_and_installs_what_is_not(self):
+		self.two_generations()
+		self.assertNotIn("emtest-lib", self.manual())
+		self.emerge("-n", "emtest-lib", "emtest-extra")
+		self.assertEqual(self.installed()["emtest-lib"], "1.0")
+		self.assertIn("emtest-extra", self.installed())
+		self.assertLessEqual({"emtest-lib", "emtest-extra"}, self.manual())
+
+	def test_an_exact_version_joins_world_like_any_other(self):
+		"""It was compared as `name=version` with the name apt was given,
+        never matched, and was marked auto for --depclean to take."""
+		self.make_deb("emtest-app", "1.0")
+		self.make_deb("emtest-app", "2.0")
+		self.publish_all_versions()
+		self.m = self.load()
+		self.emerge("emtest-app=1.0")
+		self.assertEqual(self.installed(), {"emtest-app": "1.0"})
+		self.assertIn("emtest-app", self.manual())
+
+	def test_depclean_exclude_keeps_it_and_what_it_needs(self):
+		for name, dep in (("emtest-lib", None), ("emtest-app", "emtest-lib"),
+		                  ("emtest-orphan", None)):
+			self.make_deb(name, "1.0", depends=dep)
+		self.publish()
+		self.m = self.load()
+		self.merge(["emtest-app", "emtest-orphan"], oneshot=True)
+		self.emerge("--depclean", "--exclude", "emtest-app")
+		self.assertEqual(set(self.installed()), {"emtest-app", "emtest-lib"})
 
 	def test_depclean_of_a_named_package_takes_only_that_one(self):
 		"""Through main(), against a real apt holding a real orphan that an
@@ -1223,6 +1314,26 @@ class AptlessHttpEndToEnd(Narrated):
 		self.m.main(["-1", "emtest-http"])
 		self.assertEqual(self.installed().get("emtest-http"), "1.0")
 		self.assertEqual(self.world(), [])
+
+	def test_the_merge_modifiers_through_main(self):
+		self.make_deb("emtest-lib", "1.0")
+		self.make_deb("emtest-http", "1.0", depends="emtest-lib")
+		self.write_index(["emtest-lib_1.0_all.deb",
+		                  "emtest-http_1.0_all.deb"], compression="gz")
+		self.m.main(["--sync"])
+		with self.subTest("--exclude refuses what cannot do without"):
+			with self.assertRaises(SystemExit):
+				self.m.main(["--exclude", "emtest-lib", "emtest-http"])
+			self.assertEqual(self.installed(), {})
+		with self.subTest("--onlydeps installs the rest and selects none"):
+			self.m.main(["--onlydeps", "emtest-http"])
+			self.assertEqual(self.installed(), {"emtest-lib": "1.0"})
+			self.assertEqual(self.world(), [])
+		with self.subTest("--noreplace selects what is already here"):
+			self.m.main(["-np", "emtest-lib"])
+			self.assertEqual(self.world(), [])
+			self.m.main(["-n", "emtest-lib"])
+			self.assertEqual(self.world(), ["emtest-lib"])
 
 	def test_unmerge_through_main(self):
 		self.make_deb("emtest-http", "1.0")

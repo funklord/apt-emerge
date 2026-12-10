@@ -314,6 +314,14 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
   `emerge --info --backend=dpkg` reported the apt backend and
   `emerge --backend=dpkg --info` reported the dpkg one. The flag is scanned
   before the loop now, so the same command gives the same answer.
+- `-n`/`--noreplace`, `-o`/`--onlydeps`, `--exclude`, `--keep-going`
+  (2026-12-10). **`--exclude` is arguments to one apt run**, never a hold
+  (hard rule 3): an installed package is named at its installed version, one
+  that is not as `name-`, and `refuse_excluded()` then checks apt's plan,
+  since asking a resolver is not proof. Without `-u` nothing is named,
+  because `--reinstall` would reinstall it, and the check alone carries it.
+  `--onlydeps` simulates twice: the second run names what the first would
+  have brought in, less the targets.
 - `-b`/`--buildpkg`, `-B`/`--buildpkgonly` (apt only).
 - `--dispatch-conf` / `--etc-update` (config merging).
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).

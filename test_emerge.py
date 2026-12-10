@@ -4381,6 +4381,86 @@ class TestMergeShowsWhatItRemoves(unittest.TestCase):
 		self.assertEqual(len(self.merged), 1)
 
 
+class TestABuildThatFails(unittest.TestCase):
+	"""A run of several builds where one fails. It used to exit on the spot,
+    leaving what it had installed marked manual -- in @world for ever -- and
+    their conffiles without an ancestor."""
+
+	def setUp(self):
+		self.mod = load()
+		self.tmp = tempfile.TemporaryDirectory()
+		self.addCleanup(self.tmp.cleanup)
+		self.mod.BINPKGS = self.mod.DISTFILES = self.tmp.name
+		self.mod.need_root = lambda: None
+		self.mod.load_conf = lambda: {}
+		self.mod.pending_notice = lambda conf: None
+		self.archived, self.marked, self.tried = [], [], []
+		self.mod.archive_settled = lambda conf, names: self.archived.append(
+		    list(names))
+		be = self.be = self.mod.AptBackend()
+		be._manual_set = lambda: set()
+		be._apply_marks = lambda before, oneshot, named=None: \
+		    self.marked.append(list(named))
+
+		def step(entry, env, use, opts, i, total):
+			self.tried.append(entry[0])
+			if entry[0] == "pypi-bad":
+				sys.exit(1)
+			return True
+		be._build_pypi = step
+		be._src_plan = []
+		be._pypi_plan = [("pypi-a", "1"), ("pypi-bad", "1"), ("pypi-c", "1")]
+
+	def build(self, **opts):
+		with contextlib.redirect_stdout(io.StringIO()) as out, \
+		     contextlib.redirect_stderr(out), \
+		     self.assertRaises(SystemExit) as cm:
+			self.be.build(dict({"oneshot": False, "buildpkgonly": False},
+			                   **opts))
+		self.assertEqual(cm.exception.code, 1)
+		return out.getvalue()
+
+	def test_what_was_installed_is_settled(self):
+		out = self.build()
+		self.assertEqual(self.tried, ["pypi-a", "pypi-bad"])
+		self.assertEqual(self.marked, [["pypi-a"]])
+		self.assertEqual(self.archived, [["pypi-a"]])
+		self.assertIn("pypi-bad; 1 package(s) after it not attempted", out)
+
+	def test_keep_going_builds_the_rest_and_still_fails(self):
+		out = self.build(keep_going=True)
+		self.assertEqual(self.tried, ["pypi-a", "pypi-bad", "pypi-c"])
+		self.assertEqual(self.marked, [["pypi-a", "pypi-c"]])
+		self.assertIn("failed to build: pypi-bad", out)
+
+	def test_fetchonly_fetches_sources_and_builds_nothing(self):
+		"""-f was not read on this path: `emerge -f -b foo` built foo and
+        installed it."""
+		self.be._pypi_plan, self.be._src_plan = [], [("sl", "5", "5+local1")]
+		ran = []
+
+		class R:
+			returncode = 0
+		self.mod.run = lambda cmd, **kw: (ran.append(cmd), R)[1]
+		with contextlib.redirect_stdout(io.StringIO()), \
+		     self.assertRaises(SystemExit) as cm:
+			self.be.fetch_sources()
+		self.assertEqual(cm.exception.code, 0)
+		self.assertEqual(ran, [["apt-get", "source", "--download-only",
+		                        "sl"]])
+		self.be._pypi_plan = [("pypi-a", "1")]
+		self.mod.eerror = lambda m: None
+		with self.assertRaises(SystemExit) as cm:
+			self.be.fetch_sources()
+		self.assertEqual(cm.exception.code, 1)
+
+	def test_an_upgrade_under_fetchonly_builds_nothing(self):
+		class Be:
+			name, onlydeps = "apt", False
+		self.assertEqual(self.mod._pypi_upgrades(
+		    Be, ["@world"], {"update": True, "fetchonly": True}), [])
+
+
 class TestBuildChangesAreShown(unittest.TestCase):
 	"""A source build installs its build dependencies and its product through
     a captured `apt-get -y`. One -dev package replaces another that way

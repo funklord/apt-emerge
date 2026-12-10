@@ -169,6 +169,8 @@ Ordinary operations map onto the Portage verbs you already know:
 | `emerge --deselect <pkg>` | stop counting it as one you asked for, without unmerging |
 | `emerge --depclean` | remove packages nothing depends on |
 | `emerge --depclean foo` | remove `foo`, but only if nothing installed needs it |
+| `emerge -n foo` | keep `foo`, already installed as a dependency, as one you asked for |
+| `emerge -uD --exclude 'linux-*' @world` | upgrade, leaving those alone this once |
 | `emerge --info` | the versions and settings to put in a bug report |
 | `emerge -s <regex>` | search |
 | `emerge --sync` | refresh the package indexes |
