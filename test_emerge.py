@@ -4148,6 +4148,89 @@ class TestDpkgUnmergeGuard(unittest.TestCase):
 		self.assertEqual(self.said, [])
 
 
+class TestNamedDepclean(unittest.TestCase):
+	"""`emerge --depclean foo` is Portage's safe -C: foo goes if nothing
+    installed needs it, and nothing else does. The name used to be ignored,
+    so it ran the whole-system clean instead."""
+
+	def setUp(self):
+		self.mod = load()
+		self.said = []
+		for f in ("einfo", "ewarn", "eerror"):
+			setattr(self.mod, f, self.said.append)
+
+		def pkg(name, **fields):
+			return dict({"Package": name, "Version": "1.0",
+			             "Priority": "optional"},
+			            **{k.replace("_", "-"): v for k, v in fields.items()})
+		self.mod.installed_state = lambda: {st["Package"]: st for st in (
+		    pkg("lib"), pkg("app", Depends="lib (>= 1.0)"),
+		    pkg("leaf"), pkg("orphan"),
+		    pkg("postfix", Provides="mail-transport-agent"),
+		    pkg("exim4", Provides="mail-transport-agent"),
+		    pkg("cron", Depends="mail-transport-agent"),
+		    pkg("bash", Essential="yes"))}
+		be = self.be = self.mod.DpkgBackend(pretend=True)
+		be.depclean_candidates = lambda: self.fail("cleaned the system")
+		self.gone = []
+		be.unmerge = self.gone.extend
+		self.mod.pick_backend = lambda flag, pretend=False: be
+
+	def clean(self, *argv):
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.mod.main(["--depclean", *argv])
+		return out.getvalue()
+
+	def test_only_the_named_package_goes(self):
+		self.clean("leaf")
+		self.assertEqual(self.gone, [("leaf", "1.0")])
+
+	def test_a_needed_package_is_kept_and_says_by_what(self):
+		self.clean("lib")
+		self.assertEqual(self.gone, [])
+		self.assertTrue(any("lib is kept" in s and "app" in s
+		                    for s in self.said), self.said)
+		self.assertIn("pulled in by:\n    app", self.clean("-v", "lib"))
+
+	def test_a_package_and_its_only_user_go_together(self):
+		self.clean("lib", "app")
+		self.assertEqual({n for n, _ in self.gone}, {"lib", "app"})
+
+	def test_one_of_two_providers_may_go_but_not_both(self):
+		self.clean("exim4")
+		self.assertEqual(self.gone, [("exim4", "1.0")])
+		self.gone.clear()
+		self.clean("exim4", "postfix")
+		self.assertEqual(self.gone, [])
+
+	def test_keeping_one_keeps_what_it_needs(self):
+		"""app stays because of `user`, so lib has to stay for app."""
+		inst = self.mod.installed_state()
+		inst["user"] = {"Package": "user", "Version": "1", "Depends": "app"}
+		self.assertEqual(self.mod.depclean_named(inst, ["lib", "app"]),
+		                 ([], {"app": ["user"], "lib": ["app"]}))
+
+	def test_essential_is_kept(self):
+		self.clean("bash")
+		self.assertEqual(self.gone, [])
+
+	def test_nothing_installed_by_that_name_fails(self):
+		with self.assertRaises(SystemExit):
+			self.clean("nosuch")
+
+	def test_a_set_is_refused(self):
+		with self.assertRaises(SystemExit):
+			self.clean("@world")
+
+	def test_a_failing_autoremove_is_not_a_clean_system(self):
+		class R:
+			returncode, stdout, stderr = 100, "", "E: Unmet dependencies"
+		self.mod.capture = lambda cmd, env=None: R
+		with self.assertRaises(SystemExit), \
+		     contextlib.redirect_stdout(io.StringIO()):
+			self.mod.AptBackend().depclean_candidates()
+
+
 class TestUnmergeShowsTheCascade(unittest.TestCase):
 	"""`apt-get remove` takes every dependent with it. Showing only the names
     the user typed and then running apt-get -y means confirming a removal

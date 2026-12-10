@@ -55,6 +55,14 @@ first. On the apt backend this delegates to
 .BR "apt-get autoremove" ,
 whose auto/manual-install marks are the source of truth; on the dpkg backend
 the world file is.
+.IP
+With package names it is the safe form of
+.BR --unmerge :
+only those packages are removed, whether or not they are in
+.BR @selected ,
+and only where no installed package needs them.
+.B --verbose
+shows what does.
 .TP
 .B --deselect
 Remove the given packages from the

@@ -292,6 +292,9 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
   a category-shaped first component, and dropping it hands apt a file that
   is not there.
 - `-C`/`--unmerge`, `--depclean`/`-c` (apt: `autoremove`; dpkg: world-closure).
+  `--depclean foo` removes only `foo`, and only if `needed_by()` finds nothing
+  staying that needs it; both backends share that answer. The names were
+  ignored until 2026-12-10, so it ran the whole-system clean.
 - `--deselect` — drop packages from `@selected` without unmerging them.
   apt: `apt-mark auto`; dpkg: edit the world file. Honours `-p`.
 - `--info` — the block to paste into a bug report. Its rows were chosen from

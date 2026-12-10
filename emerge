@@ -3890,6 +3890,56 @@ class Verifier:
 # dpkg backend
 # ---------------------------------------------------------------------------
 
+def needed_by(inst, victims):
+	"""{victim: [installed packages that need it]}, for removing all of
+    `victims` at once. A package is needed when a Depends or Pre-Depends of
+    something staying names it, or a virtual it provides, and nothing else
+    that stays satisfies that dependency."""
+	victims = set(victims)
+	iprov = DpkgBackend._inst_provides(inst)
+	offers = {v: {v} for v in victims}
+	for virtual, givers in iprov.items():
+		for giver, _ in givers:
+			if giver in victims:
+				offers.setdefault(virtual, set()).add(giver)
+
+	def stays(dn, op, ver):
+		if dn in inst and dn not in victims and \
+		   (op is None or meets(inst[dn]["Version"], op, ver)):
+			return True
+		return any(giver not in victims
+		           and (op is None or (pver and meets(pver, op, ver)))
+		           for giver, pver in iprov.get(dn, ()))
+
+	users = {}
+	for name, st in inst.items():
+		if name in victims:
+			continue
+		for field in ("Depends", "Pre-Depends"):
+			for alts in parse_depends(st.get(field, "")):
+				hit = set().union(*(offers.get(a[0], ()) for a in alts))
+				if not hit or any(stays(*a) for a in alts):
+					continue
+				for v in hit:
+					if name not in users.setdefault(v, []):
+						users[v].append(name)
+	return users
+
+def depclean_named(inst, names):
+	"""Which of the installed `names` may go, Portage's `--depclean foo`:
+    those nothing staying needs. Returns `(removable, kept)`, with `kept`
+    mapping each refused name to what needs it."""
+	kept = {n: ["the base system (Essential or required)"]
+	        for n in names if is_protected(inst[n])}
+	removable = {n for n in names if n not in kept}
+	while True:
+		# One that stays can need another that was going, so go round again.
+		users = needed_by(inst, removable)
+		if not users:
+			return [n for n in names if n in removable], kept
+		kept.update(users)
+		removable -= set(users)
+
 class DpkgBackend:
 	name = "dpkg"
 
@@ -4528,20 +4578,6 @@ class DpkgBackend:
 
 	# -- unmerge & depclean --------------------------------------------------
 
-	def _reverse_deps(self, inst, victims):
-		rdeps = {}
-		for name, st in inst.items():
-			if name in victims:
-				continue
-			for field in ("Depends", "Pre-Depends"):
-				for alts in parse_depends(st.get(field, "")):
-					names = [a[0] for a in alts]
-					if any(n in victims for n in names) and \
-					   all(n in victims or n not in inst for n in names):
-						for v in set(names) & victims:
-							rdeps.setdefault(v, []).append(name)
-		return rdeps
-
 	def unmerge_candidates(self, targets, opts):
 		inst = installed_state()
 		self._warn_multiarch()
@@ -4567,7 +4603,7 @@ class DpkgBackend:
 				eerror(f"{t} is Essential/required; refusing to unmerge.")
 				sys.exit(1)
 			removals.append((t, inst[t]["Version"]))
-		rdeps = self._reverse_deps(inst, {p for p, _ in removals})
+		rdeps = needed_by(inst, {p for p, _ in removals})
 		for victim, users in rdeps.items():
 			ewarn(f"{victim} is required by: {', '.join(users[:6])}"
 			      + (" ..." if len(users) > 6 else ""))
@@ -4589,9 +4625,7 @@ class DpkgBackend:
 			eerror("Unmerging would break reverse dependencies. Unmerge "
 			       "them together:")
 			eerror(f"    emerge -C {' '.join(everything)}")
-			# The hatch stays, because this analysis can over-report: it
-			# does not consider Provides, so a dependency satisfied by a
-			# virtual package looks broken here and not to dpkg.
+			# The hatch stays: dpkg has the last word on what breaks.
 			eerror("...or use -a to try anyway.")
 			sys.exit(1)
 		return removals
@@ -4983,6 +5017,12 @@ class AptBackend:
 
 	def depclean_candidates(self):
 		r = capture(["apt-get", "-s", "-qq", "autoremove"])
+		if r.returncode != 0:
+			# A system apt cannot reason about is not a clean one, which is
+			# how an empty list would read.
+			calc_deps_done(ok=False)
+			eerror((r.stderr or r.stdout).strip().replace("E: ", ""))
+			sys.exit(1)
 		removals = apt_removals(r.stdout, self._installed_version)
 		self._depclean = True
 		return removals
@@ -7197,6 +7237,9 @@ whichever comes first. --help, --version and --info answer and exit.
                  backend this delegates to `apt-get autoremove`, and apt's
                  auto/manual-install marks are the source of truth; on the
                  dpkg backend the world file is.
+                 With package names it is the safe --unmerge: it removes only
+                 those packages, in @selected or not, and only where no
+                 installed package needs them. --verbose shows what does.
 
    --deselect
                  Removes the given packages from the @selected set without
@@ -7835,13 +7878,44 @@ def main(argv):
 		be.search(pkgs, opts["searchdesc"]); return
 
 	if opts["depclean"]:
+		if any(p.startswith("@") for p in pkgs):
+			eerror("--depclean takes package names, or nothing for the whole "
+			       "system; not a set.")
+			sys.exit(1)
+		kept = {}
 		calc_deps_start()
-		removals = be.depclean_candidates()
-		calc_deps_done()
+		if pkgs:
+			# Named, it is the safe -C: these packages and no others. They
+			# used to be ignored, so `--depclean foo` cleaned the system.
+			inst = installed_state()
+			here = [p for p in dict.fromkeys(pkgs) if p in inst]
+			names, kept = depclean_named(inst, here)
+			calc_deps_done()
+			for p in pkgs:
+				if p not in inst:
+					ewarn(f"{p} is not installed; skipping.")
+			if not here:
+				sys.exit(1)
+			removals = be.unmerge_candidates(names, opts) if names else []
+		else:
+			removals = be.depclean_candidates()
+			calc_deps_done()
+		for name, users in kept.items():
+			if opts["verbose"]:
+				print(f"\n  {BGREEN(name + '-' + inst[name]['Version'])} "
+				      f"pulled in by:")
+				for user in sorted(users):
+					print(f"    {user}")
+			else:
+				more = len(users) - 3
+				einfo(f"{name} is kept; needed by "
+				      + ", ".join(sorted(users)[:3])
+				      + (f" and {more} more (--verbose)" if more > 0
+				         else ""))
 		if not removals:
 			print(f"\n{ARROW} No packages selected for removal by depclean")
 			return
-		print_unmerge_list(removals)
+		print_unmerge_list(removals, names if pkgs else None)
 		if opts["pretend"]:
 			return
 		if opts["ask"] and not ask_continue("unmerge"):

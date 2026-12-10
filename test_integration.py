@@ -882,6 +882,21 @@ class AptBackendEndToEnd(Narrated):
 			self.assertTrue(any("-d" in cmd for cmd in seen),
 			                f"no download-only invocation among {seen}")
 
+	def test_depclean_of_a_named_package_takes_only_that_one(self):
+		"""Through main(), against a real apt holding a real orphan that an
+        unnamed --depclean would have taken."""
+		for name, dep in (("emtest-lib", None), ("emtest-app", "emtest-lib"),
+		                  ("emtest-leaf", None), ("emtest-orphan", None)):
+			self.make_deb(name, "1.0", depends=dep)
+		self.publish()
+		self.m = self.load()
+		self.merge(["emtest-app", "emtest-leaf"])
+		self.merge(["emtest-orphan"], oneshot=True)
+		self.m.pick_backend = lambda flag, pretend=False: self.m.AptBackend()
+		self.m.main(["--depclean", "emtest-lib", "emtest-leaf"])
+		self.assertEqual(set(self.installed()),
+		                 {"emtest-app", "emtest-lib", "emtest-orphan"})
+
 	def test_a_conflicting_package_is_planned_for_removal(self):
 		"""Against a real apt: its simulation names the package that has to
         go, and the merge then really takes it."""
