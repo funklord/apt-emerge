@@ -3168,13 +3168,51 @@ def parse_depends(field):
 # Shared display layer
 # ---------------------------------------------------------------------------
 
-def print_merge_list(merges, verbose):
+def merge_tree(merges, stanzas):
+	"""(merges, depths) for --tree: each package below the first one in the
+    plan that needs it, so the plan says why it is there. `stanzas` maps a
+    name to its index stanza. One needed by nothing else in the plan -- a
+    target, or an upgrade an installed package asked for -- is at depth 0."""
+	rows = {}                           # a name twice is two architectures
+	for m in merges:
+		rows.setdefault(m[0], []).append(m)
+	givers = {}
+	for name in rows:
+		for alts in parse_depends(stanzas.get(name, {}).get("Provides", "")):
+			givers.setdefault(alts[0][0], []).append(name)
+	children, needed = {}, set()
+	for name in rows:
+		found = []
+		for field in ("Pre-Depends", "Depends", "Recommends"):
+			for alts in parse_depends(stanzas.get(name, {}).get(field, "")):
+				for dn, _, _ in alts:
+					found += [n for n in ([dn] if dn in rows
+					                      else givers.get(dn, []))
+					          if n != name and n not in found]
+		children[name] = found
+		needed |= set(found)
+	order, depths, seen = [], [], set()
+	# A dependency cycle has no top, so whatever is left starts one.
+	for top in [n for n in rows if n not in needed] + list(rows):
+		stack = [(top, 0)]
+		while stack:
+			name, depth = stack.pop()
+			if name in seen:
+				continue
+			seen.add(name)
+			order += rows[name]
+			depths += [depth] * len(rows[name])
+			stack += [(c, depth + 1) for c in reversed(children[name])]
+	return order, depths
+
+def print_merge_list(merges, verbose, depths=None):
 	"""merges: [(name, newver, oldver|None, size_bytes, kind, use)]
-    kind: 'ebuild' (source build / normal merge) | 'binary' (dep .deb)"""
+    kind: 'ebuild' (source build / normal merge) | 'binary' (dep .deb)
+    `depths` indents each line, as merge_tree() works them out."""
 	n_new = n_up = n_down = n_re = 0
 	dl = 0
 	rebuilt, upgraded = [], []
-	for name, newver, oldver, size, kind, use in merges:
+	for at, (name, newver, oldver, size, kind, use) in enumerate(merges):
 		if oldver is None:
 			flag, col = "N", GREEN; n_new += 1
 		else:
@@ -3184,6 +3222,7 @@ def print_merge_list(merges, verbose):
 			else:       flag, col = "R", YELLOW; n_re += 1
 		label = GREEN("ebuild") if kind == "ebuild" else BLUE("binary")
 		line = (f"[{label}  {col(flag)}    ] "
+		        + "  " * (depths[at] if depths else 0) +
 		        f"{BGREEN(name + '-' + newver)}")
 		if flag in "UD":
 			line += f" [{BLUE(oldver)}]"
@@ -4361,6 +4400,10 @@ class DpkgBackend:
 		refuse_excluded(self.exclude, merges)
 		return merges
 
+	def plan_stanzas(self, merges):
+		"""{name: stanza} at the versions planned, for --tree."""
+		return {st["Package"]: st for st in self._plan}
+
 	def _resolve_inner(self, worklist, atoms, inst, iprov, update, pins):
 		"""Core resolver. `pins` maps name -> chosen stanza, overriding the
         default 'newest' pick (used by the no-upgrade search to force older
@@ -4921,6 +4964,18 @@ class AptBackend:
 		self._action = ["install"] + pins if pins else ["install"] + atoms
 		self._merges = merges
 		return merges
+
+	@staticmethod
+	def plan_stanzas(merges):
+		"""{name: stanza} at the versions planned, for --tree."""
+		out = {}
+		want = [f"{m[0]}={m[1]}" for m in merges]
+		for i in range(0, len(want), 200):
+			r = capture(["apt-cache", "show"] + want[i:i + 200])
+			for st in parse_stanzas(r.stdout):
+				if "Package" in st:
+					out.setdefault(st["Package"], st)
+		return out
 
 	def _hold_excluded(self):
 		"""apt arguments that leave what --exclude names as it is, for this
@@ -7644,6 +7699,10 @@ Options:
                  Source builds (-b/-B) are listed as [ebuild]; pre-built
                  repository packages alongside them appear as [binary].
 
+   --tree (-t)   With --pretend, --ask or --verbose, show each package
+                 indented below the one that needs it, instead of in merge
+                 order: why each is in the plan.
+
    --update (-u) Updates packages to the best version available. Without
                  --update, targets that are already installed and current
                  are re-merged (reinstalled), as in Gentoo. Targets that
@@ -7672,7 +7731,7 @@ Debian notes:
    Release file (see --sync and --no-verify above).
    Options asking for what already happens here, or for something Debian
    has no notion of, are accepted and ignored: --newuse (-N),
-   --changed-use (-U), --quiet (-q), --tree (-t), --usepkg (-k),
+   --changed-use (-U), --quiet (-q), --usepkg (-k),
    --usepkgonly (-K), --getbinpkg (-g), --getbinpkgonly (-G),
    --with-bdeps, --autounmask, --load-average and their relatives.
    --ask, --verbose, --deep and --buildpkg take y or n, as --ask=n.
@@ -7688,23 +7747,23 @@ LONG_FLAGS = {"--ask": "a", "--verbose": "v", "--pretend": "p", "--update": "u",
               "--searchdesc": "S", "--unmerge": "C", "--fetchonly": "f",
               "--oneshot": "1", "--deselect": "W", "--depclean": "c",
               "--buildpkg": "b", "--buildpkgonly": "B",
-              "--noreplace": "n", "--onlydeps": "o"}
+              "--noreplace": "n", "--onlydeps": "o", "--tree": "t"}
 
 FLAG_OPTS = {"a": "ask", "v": "verbose", "p": "pretend", "u": "update",
              "D": "deep", "s": "search", "S": "searchdesc", "C": "unmerge",
              "f": "fetchonly", "1": "oneshot", "c": "depclean",
              "W": "deselect", "b": "buildpkg", "B": "buildpkgonly",
-             "n": "noreplace", "o": "onlydeps"}
+             "n": "noreplace", "o": "onlydeps", "t": "tree"}
 
 # Options Portage users type every day that ask for what already happens here
 # (repository packages are binary: -k, -g) or for something Debian has no
 # notion of (USE flags, slots). Refusing the line over one of them would make
 # a working command fail; anything that would change the result is refused.
-IGNORED_LETTERS = "NUqtkKgG"
+IGNORED_LETTERS = "NUqkKgG"
 IGNORED_OPTS = {
     "--newuse", "--changed-use", "--changed-deps", "--changed-slot",
     "--quiet", "--quiet-build", "--quiet-fail", "--quiet-unmerge-warn",
-    "--nospinner", "--tree", "--columns", "--unordered-display",
+    "--nospinner", "--columns", "--unordered-display",
     "--usepkg", "--usepkgonly", "--getbinpkg", "--getbinpkgonly",
     "--with-bdeps", "--with-bdeps-auto", "--complete-graph",
     "--dynamic-deps", "--verbose-conflicts", "--rebuilt-binaries",
@@ -7958,7 +8017,7 @@ def main(argv):
 	                           "unmerge", "depclean", "deselect", "sync",
 	                           "buildpkg", "buildpkgonly", "dispatch",
 	                           "no_dep_upgrade", "no_verify", "noreplace",
-	                           "onlydeps", "keep_going")}
+	                           "onlydeps", "keep_going", "tree")}
 	pkgs, backend_flag = [], None
 	# Read --backend= before the loop, not during it. `--info` and `-V`
 	# answer and return from inside the loop, so with the flag read in
@@ -8132,6 +8191,11 @@ def main(argv):
 		eerror("--onlydeps with a source build is `apt-get build-dep`; "
 		       "run that.")
 		sys.exit(1)
+	if opts["no_dep_upgrade"] and (opts["buildpkg"] or opts["buildpkgonly"]):
+		# It was dropped here without a word, and it is a safety flag.
+		eerror("--no-dep-upgrade does not reach a source build: apt-get "
+		       "build-dep chooses what that installs. See -p for the plan.")
+		sys.exit(1)
 
 	if opts["sync"]:
 		# the apt backend's sync is apt-get update, which verifies on its own
@@ -8218,6 +8282,11 @@ def main(argv):
 		# says so with a non-zero status when none of its targets were
 		# installed. Two verbs that both mean "you named things I could not
 		# act on" should not disagree about whether that is a failure.
+		if opts["ask"] and not opts["pretend"]:
+			if not be.deselect(pkgs, True):
+				sys.exit(1)
+			if not ask_continue("deselect"):
+				print("\nQuitting."); sys.exit(1)
 		if not be.deselect(pkgs, opts["pretend"]):
 			sys.exit(1)
 		return
@@ -8386,8 +8455,15 @@ def _finish_merge(be, merges, pkgs, opts):
 		      "Nothing to merge; all targets are already up to date.")
 		return
 	if opts["pretend"] or opts["ask"] or opts["verbose"]:
-		print("\nThese are the packages that would be merged, in order:\n")
-		print_merge_list(merges, opts["verbose"])
+		if opts["tree"]:
+			print("\nThese are the packages that would be merged, "
+			      "each below what needs it:\n")
+			rows, depths = merge_tree(merges, be.plan_stanzas(merges))
+			print_merge_list(rows, opts["verbose"], depths)
+		else:
+			print("\nThese are the packages that would be merged, "
+			      "in order:\n")
+			print_merge_list(merges, opts["verbose"])
 	if not opts["fetchonly"]:
 		show_removals(be, removals, opts, about_to_ask=True)
 	if opts["pretend"]:

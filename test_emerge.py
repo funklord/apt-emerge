@@ -4148,6 +4148,48 @@ class TestDpkgUnmergeGuard(unittest.TestCase):
 		self.assertEqual(self.said, [])
 
 
+class TestMergeTree(unittest.TestCase):
+	"""--tree: each package below what needs it. It was accepted, documented
+    as ignored, and refused in its long form."""
+
+	def tree(self, names, **depends):
+		stanzas = {n: {"Package": n, **f} for n, f in depends.items()}
+		merges = [(n, "1", None, 0, "ebuild", "") for n in names]
+		rows, depths = em.merge_tree(merges, stanzas)
+		return [(r[0], d) for r, d in zip(rows, depths)]
+
+	def test_a_dependency_sits_below_its_user(self):
+		self.assertEqual(
+		    self.tree(["libb", "liba", "app"],
+		              app={"Depends": "liba (>= 1), libc6"},
+		              liba={"Pre-Depends": "libb"}),
+		    [("app", 0), ("liba", 1), ("libb", 2)])
+
+	def test_a_virtual_leads_to_its_provider(self):
+		self.assertEqual(
+		    self.tree(["postfix", "cron"],
+		              cron={"Recommends": "mail-transport-agent"},
+		              postfix={"Provides": "mail-transport-agent"}),
+		    [("cron", 0), ("postfix", 1)])
+
+	def test_nothing_is_lost_or_doubled(self):
+		"""A cycle has no top, a shared dependency two users, and a package
+        of two architectures two rows."""
+		got = self.tree(["a", "b", "x", "y", "lib", "lib", "stray"],
+		                a={"Depends": "b"}, b={"Depends": "a"},
+		                x={"Depends": "lib"}, y={"Depends": "lib"})
+		self.assertEqual(sorted(n for n, _ in got),
+		                 ["a", "b", "lib", "lib", "stray", "x", "y"])
+
+	def test_the_list_is_indented(self):
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			load().print_merge_list([("app", "1", None, 0, "ebuild", ""),
+			                         ("lib", "1", None, 0, "ebuild", "")],
+			                        False, [0, 1])
+		self.assertIn("] app-1\n", out.getvalue())
+		self.assertIn("]   lib-1\n", out.getvalue())
+
+
 class TestNamedDepclean(unittest.TestCase):
 	"""`emerge --depclean foo` is Portage's safe -C: foo goes if nothing
     installed needs it, and nothing else does. The name used to be ignored,
@@ -6618,6 +6660,19 @@ class TestPortageSpellings(unittest.TestCase):
 		self.resolved("-j3", "nano")
 		self.assertEqual(self.mod.AptBackend._build_use().split()[-1],
 		                 "parallel=3")
+
+	def test_a_safety_flag_is_not_dropped_by_a_source_build(self):
+		with self.assertRaises(SystemExit):
+			self.resolved("--no-dep-upgrade", "-b", "nano")
+
+	def test_ask_reaches_deselect(self):
+		did = []
+		self.be.deselect = lambda names, pretend: did.append(pretend) or names
+		self.mod.ask_continue = lambda verb: False
+		with contextlib.redirect_stdout(io.StringIO()), \
+		     self.assertRaises(SystemExit):
+			self.mod.main(["-a", "--deselect", "nano"])
+		self.assertEqual(did, [True])
 
 	def test_nonsense_is_still_refused(self):
 		for argv in (["--ask=maybe", "nano"], ["-jx", "nano"],

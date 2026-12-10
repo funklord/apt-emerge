@@ -906,6 +906,15 @@ class AptBackendEndToEnd(Narrated):
 		self.make_deb("emtest-other", "2.0")
 		self.publish()
 
+	def test_tree_reads_the_planned_versions(self):
+		self.two_generations()
+		be = self.m.AptBackend()
+		merges = be.resolve(["@world"], update=True, deep=True)
+		rows, depths = self.m.merge_tree(merges, be.plan_stanzas(merges))
+		at = {r[0]: d for r, d in zip(rows, depths)}
+		self.assertEqual(at, {"emtest-app": 0, "emtest-lib": 1,
+		                      "emtest-extra": 1, "emtest-other": 0})
+
 	def test_exclude_leaves_an_installed_package_alone(self):
 		self.two_generations()
 		before = self.manual()

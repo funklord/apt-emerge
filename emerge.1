@@ -320,6 +320,12 @@ a merge that would remove something in
 .B @selected
 is refused.
 .TP
+.BR --tree ", " -t
+With
+.BR --pretend ", " --ask " or " --verbose ,
+show each package indented below the one that needs it, instead of in merge
+order.
+.TP
 .BR --update ", " -u
 Update to the best available version. Without it, targets that are already
 installed and current are re-merged, as in Gentoo.
@@ -346,7 +352,7 @@ Leave
 .B EMERGE_DEFAULT_OPTS
 out of this run.
 .TP
-.BR --newuse ", " -N ", " --changed-use ", " -U ", " --quiet ", " -q ", " --tree ", " -t ", " --usepkg ", " -k ", " --usepkgonly ", " -K ", " --getbinpkg ", " -g ", " --getbinpkgonly ", " -G ", " --with-bdeps ", " --autounmask ", " --load-average
+.BR --newuse ", " -N ", " --changed-use ", " -U ", " --quiet ", " -q ", " --usepkg ", " -k ", " --usepkgonly ", " -K ", " --getbinpkg ", " -g ", " --getbinpkgonly ", " -G ", " --with-bdeps ", " --autounmask ", " --load-average
 Accepted and ignored, with the options related to them: each asks for what
 already happens here, or for something Debian has no notion of.
 .PP
