@@ -685,7 +685,7 @@ class AptBackendEndToEnd(Narrated):
 		return subprocess.run(cmd, capture_output=True, text=True,
 		                      env=self.env, **kw)
 
-	def make_deb(self, name, version, depends=None):
+	def make_deb(self, name, version, depends=None, conflicts=None):
 		d = os.path.join(self.dir, "build", f"{name}_{version}")
 		shutil.rmtree(d, ignore_errors=True)
 		os.makedirs(os.path.join(d, "DEBIAN"))
@@ -694,6 +694,8 @@ class AptBackendEndToEnd(Narrated):
 		       "Architecture: all", "Maintainer: t <t@t>"]
 		if depends:
 			ctl.append(f"Depends: {depends}")
+		if conflicts:
+			ctl.append(f"Conflicts: {conflicts}")
 		ctl.append(f"Description: test package {name}")
 		with open(os.path.join(d, "DEBIAN", "control"), "w") as f:
 			f.write("\n".join(ctl) + "\n")
@@ -879,6 +881,23 @@ class AptBackendEndToEnd(Narrated):
 			# .deb there and was about to report a bug that is not there.
 			self.assertTrue(any("-d" in cmd for cmd in seen),
 			                f"no download-only invocation among {seen}")
+
+	def test_a_conflicting_package_is_planned_for_removal(self):
+		"""Against a real apt: its simulation names the package that has to
+        go, and the merge then really takes it."""
+		self.make_deb("emtest-old", "1.0")
+		self.make_deb("emtest-new", "1.0", conflicts="emtest-old")
+		self.publish()
+		self.m = self.load()
+		self.merge(["emtest-old"])
+		be = self.m.AptBackend()
+		be.resolve(["emtest-new"])
+		self.assertEqual(be.removals, [("emtest-old", "1.0")])
+		self.merge(["emtest-new"])
+		self.assertEqual(self.installed(), {"emtest-new": "1.0"})
+		be = self.m.AptBackend()
+		be.resolve(["emtest-new"])
+		self.assertEqual(be.removals, [])
 
 	def test_no_dep_upgrade_does_not_drag_dependencies_into_world(self):
 		"""The @world leak, against a real apt and a real apt-mark.

@@ -3223,6 +3223,31 @@ def print_merge_list(merges, verbose):
 		einfo("Same upstream version, so your session keeps running. Open apps "
 		      "stay on the old build until you log out.")
 
+def print_removals(removals, selected):
+	"""What a merge takes away: installed packages that conflict with what is
+    being merged, in Portage's `[uninstall ]` form. `selected` is @selected,
+    and what the user chose is marked, because losing that is the surprise."""
+	print()
+	for name, ver in removals:
+		line = f"[{RED('uninstall')}     ] {RED(name + '-' + ver)}"
+		if name in selected:
+			line += f" {YELLOW('(selected)')}"
+		print(line)
+	print()
+	ewarn(f"{len(removals)} installed package(s) would be REMOVED to make "
+	      f"way for this merge.")
+
+def removals_need_consent(removals, selected):
+	"""The error lines for a merge that would remove something the user chose,
+    when nothing is going to ask. Empty when it may go ahead: a conflicting
+    package apt pulled in by itself gives way, as Portage's soft blocks do,
+    but one in @selected was asked for by name and is not traded silently."""
+	chosen = [n for n, _ in removals if n in selected]
+	if not chosen:
+		return []
+	return [f"This would remove {', '.join(chosen)}, which you selected.",
+	        "Use -a to confirm it, or --deselect what may go."]
+
 def print_unmerge_list(removals, requested=None):
 	"""removals: [(name, version)] -- everything that will actually go.
 
@@ -4697,10 +4722,22 @@ class _AptIndex:
 		return self._provides.get(name, [])
 
 
+def apt_removals(simulation, version_of):
+	"""[(name, version)] for the packages an `apt-get -s` run would remove.
+    The name stops at a colon: under multiarch apt writes `foo:amd64`."""
+	out = []
+	for line in simulation.splitlines():
+		m = re.match(r"^Remv ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])?", line)
+		if m:
+			out.append((m.group(1),
+			            m.group(2) or version_of(m.group(1)) or "?"))
+	return out
+
 class AptBackend:
 	name = "apt"
 
 	def __init__(self):
+		self.removals = []     # what the planned merge would take away
 		self._action = None    # remembered apt-get action for merge()
 		self._merges = []
 
@@ -4810,6 +4847,10 @@ class AptBackend:
 				if old is None:
 					old = self._installed_version(name)
 				raw.append((name, new, old))
+		# apt removes what conflicts with the targets, and merge() runs it
+		# with -y, so this is the only place anybody can be told: `emerge -a
+		# postfix` listed postfix, asked, and took exim4 away unmentioned.
+		self.removals = apt_removals(r.stdout, self._installed_version)
 		sizes = self._sizes([n for n, _, _ in raw])
 		merges = [(n, new, old, sizes.get(n, 0), "ebuild", "")
 		          for n, new, old in raw]
@@ -4901,13 +4942,7 @@ class AptBackend:
 		if r.returncode != 0:
 			eerror((r.stderr or r.stdout).strip().replace("E: ", ""))
 			sys.exit(1)
-		removals = []
-		for line in r.stdout.splitlines():
-			m = re.match(r"^Remv ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])?", line)
-			if m:
-				removals.append((m.group(1),
-				                 m.group(2)
-				                 or self._installed_version(m.group(1)) or "?"))
+		removals = apt_removals(r.stdout, self._installed_version)
 		# Same guard the dpkg backend applies: an unmerge that takes
 		# dependents with it is not something to do silently, and without -a
 		# there is no confirmation step at all before apt-get -y runs.
@@ -4921,13 +4956,7 @@ class AptBackend:
 
 	def depclean_candidates(self):
 		r = capture(["apt-get", "-s", "-qq", "autoremove"])
-		removals = []
-		for line in r.stdout.splitlines():
-			m = re.match(r"^Remv ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])?", line)
-			if m:
-				removals.append((m.group(1),
-				                 m.group(2) or self._installed_version(m.group(1))
-				                 or "?"))
+		removals = apt_removals(r.stdout, self._installed_version)
 		self._depclean = True
 		return removals
 
@@ -7339,6 +7368,9 @@ Options:
                  U = updating (to another version)
                  D = downgrading (best version seems lower)
                  R = replacing (remerging same version)
+                 Installed packages the merge has to remove are listed as
+                 [uninstall], with or without --pretend; without --ask, a
+                 merge that would remove something in @selected is refused.
                  Source builds (-b/-B) are listed as [ebuild]; pre-built
                  repository packages alongside them appear as [binary].
 
@@ -7930,7 +7962,8 @@ def _pypi_upgrades(be, pkgs, opts):
 def _finish_merge(be, merges, pkgs, opts):
 	pypi = _pypi_upgrades(be, pkgs, opts)
 	merges = list(merges) + pypi
-	if not merges:
+	removals = getattr(be, "removals", [])
+	if not merges and not removals:
 		einfo("No outdated packages were found on your system."
 		      if any(p.startswith("@") for p in pkgs) else
 		      "Nothing to merge; all targets are already up to date.")
@@ -7938,12 +7971,21 @@ def _finish_merge(be, merges, pkgs, opts):
 	if opts["pretend"] or opts["ask"] or opts["verbose"]:
 		print("\nThese are the packages that would be merged, in order:\n")
 		print_merge_list(merges, opts["verbose"])
+	if removals and not opts["fetchonly"]:
+		# Shown without -p, -a or -v too: nothing else here destroys anything.
+		selected = be._manual_set()
+		print_removals(removals, selected)
+		refusal = removals_need_consent(removals, selected)
+		if refusal and not opts["ask"] and not opts["pretend"]:
+			for line in refusal:
+				eerror(line)
+			sys.exit(1)
 	if opts["pretend"]:
 		return
 	if opts["ask"] and not ask_continue():
 		print("\nQuitting."); sys.exit(1)
 	archive = merges[:len(merges) - len(pypi)]
-	if archive:
+	if archive or removals:
 		be.merge(archive, pkgs, opts)
 	if pypi:
 		be._atoms = []                  # an upgrade adds nothing to @world

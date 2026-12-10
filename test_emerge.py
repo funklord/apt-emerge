@@ -4229,6 +4229,72 @@ class TestUnmergeShowsTheCascade(unittest.TestCase):
 		self.assertEqual(got, [("tree", "2.2.1-1")])
 
 
+class TestMergeShowsWhatItRemoves(unittest.TestCase):
+	"""apt removes what conflicts with a merge's targets, and the merge runs
+    it with -y. Only `Inst` lines were read, so `emerge -a postfix` listed
+    postfix, asked, and took exim4 away with nothing having said so."""
+
+	def setUp(self):
+		self.mod = load()
+		self.out = io.StringIO()
+		self.errors = []
+		self.mod.eerror = self.errors.append
+		self.merged = []
+		be = self.mod.AptBackend()
+		be._sizes = lambda names: {}
+		be._installed_version = lambda p: None
+		be._manual_set = lambda: self.manual
+		be.merge = lambda merges, targets, opts: self.merged.append(merges)
+		self.mod.pick_backend = lambda flag, pretend=False: be
+		self.manual = set()
+
+		class R:
+			returncode, stderr = 0, ""
+			stdout = ("Remv exim4-base:amd64 [4.98] [gpg-wks-server:amd64 ]\n"
+			          "Inst postfix (3.10 Debian:13 [amd64])\n")
+		self.mod.capture = lambda cmd, env=None: R
+
+	def emerge(self, *argv):
+		with contextlib.redirect_stdout(self.out):
+			self.mod.main(list(argv))
+		return self.out.getvalue()
+
+	def test_pretend_lists_the_removal(self):
+		out = self.emerge("-p", "postfix")
+		self.assertIn("uninstall     ] exim4-base-4.98", out)
+		self.assertIn("REMOVED", out)
+		self.assertEqual(self.merged, [])
+
+	def test_an_unrequested_package_gives_way_but_is_named(self):
+		self.assertIn("exim4-base-4.98", self.emerge("postfix"))
+		self.assertEqual(len(self.merged), 1)
+
+	def test_a_selected_package_is_not_removed_unasked(self):
+		self.manual = {"exim4-base"}
+		with self.assertRaises(SystemExit) as cm:
+			self.emerge("postfix")
+		self.assertEqual(cm.exception.code, 1)
+		self.assertEqual(self.merged, [])
+		self.assertIn("exim4-base", self.errors[0])
+
+	def test_ask_shows_it_before_the_question(self):
+		self.manual = {"exim4-base"}
+		at_question = []
+
+		def answer(verb="merge"):
+			at_question.append(self.out.getvalue())
+			return True
+		self.mod.ask_continue = answer
+		self.emerge("-a", "postfix")
+		self.assertIn("exim4-base-4.98 (selected)", at_question[0])
+		self.assertEqual(len(self.merged), 1)
+
+	def test_fetchonly_removes_nothing_and_says_nothing(self):
+		self.manual = {"exim4-base"}
+		self.assertNotIn("REMOVED", self.emerge("-f", "postfix"))
+		self.assertEqual(len(self.merged), 1)
+
+
 class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 	"""The exact dpkg command sequence the dpkg backend issues.
 

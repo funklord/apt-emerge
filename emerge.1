@@ -277,6 +277,14 @@ updating,
 downgrading and
 .B R
 remerging the same version.
+.IP
+An installed package that conflicts with the merge and has to go is listed as
+.BR [uninstall] ,
+with or without this option. Without
+.BR --ask ,
+a merge that would remove something in
+.B @selected
+is refused.
 .TP
 .BR --update ", " -u
 Update to the best available version. Without it, targets that are already

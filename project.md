@@ -2703,6 +2703,21 @@ documented in the README and the man page for that reason.
 **When touching one backend, check the other.** They were written months
 apart and drift silently because nothing enforces the shared contract.
 
+### A merge removed packages without saying so (2026-12-10)
+
+`AptBackend.resolve` read only the `Inst` lines of apt's simulation, and
+`merge` runs apt with `-y`. Whatever apt removed to make way -- `ufw` takes
+`iptables-persistent`, `postfix` takes exim4, `gcc-multilib` the installed
+cross-compilers, all measured on one desktop -- went with nothing said, not
+even under `-a`. `unmerge` had been guarded against the same thing.
+
+The `Remv` lines are the plan's other half now: every merge lists them as
+Portage's `[uninstall ]`, with or without `-p`/`-a`/`-v`. **Without `-a` a
+merge that would remove a member of `@selected` is refused**; a package
+apt pulled in by itself gives way, as Portage's soft blocks do. Refusing
+every removal was rejected: an unattended `emerge -uD @world` would stop on
+each library transition, which is what dist-upgrade is for.
+
 ## A green check is not evidence until you know what it checked
 
 The parity lesson above came from diffing two implementations. This one came
