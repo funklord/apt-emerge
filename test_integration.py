@@ -1049,6 +1049,15 @@ class AptBackendEndToEnd(Narrated):
 		self.assertEqual(be.left_out, (["emtest-lib"], 1))
 		be.resolve(["@world"], update=True)
 		self.assertEqual(be.left_out[1], 1)
+		with self.subTest("a held member of the set does not stop the rest"):
+			r = self.sh("apt-mark", *self.apt_opts, "hold", "emtest-other")
+			self.assertEqual(r.returncode, 0, r.stderr)
+			self.emerge("-u", "@world")
+			self.assertEqual(self.installed()["emtest-app"], "2.0")
+			self.assertEqual(self.installed()["emtest-other"], "1.0")
+			be = self.m.AptBackend()
+			self.assertEqual(be.resolve(["@world"], update=True), [])
+			self.assertIn("emtest-other", be.left_out[0])
 
 	def test_exclude_leaves_an_installed_package_alone(self):
 		self.two_generations()

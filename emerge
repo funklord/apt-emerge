@@ -4163,6 +4163,11 @@ class DpkgBackend:
 	name = "dpkg"
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	left_out = ([], 0)                 # nothing is held back here
+	takes_along = None                 # this backend knows one architecture
+
+	@staticmethod
+	def identify(atom, inst):
+		return atom if atom in inst else None
 
 	@staticmethod
 	def last_sync():
@@ -5299,6 +5304,15 @@ class AptBackend:
 			atoms = [a for a in atoms
 			         if not excluded(a.split("=")[0], self.exclude)]
 			members = [m for m in members if not excluded(m, self.exclude)]
+		# A set does not name its members the way a person does, and one on
+		# hold that has an update made apt refuse the whole run -- after a
+		# plan that listed it, since the simulation does not mind. One typed
+		# out still meets that refusal.
+		held = self._held() if members else set()
+		policy = self._policy_batch(sorted(held.intersection(members)))
+		waiting = [n for n in held.intersection(members)
+		           if len({"", "(none)", *policy.get(bare(n), ())}) > 3]
+		members = [m for m in members if m not in held]
 		self._atoms = list(atoms)          # only these are world candidates
 		if no_dep_upgrade:
 			self._resolve_no_upgrade(atoms, members, update, allow)
@@ -5334,6 +5348,8 @@ class AptBackend:
 				self.removals = []
 				return []
 			stdout, raw = self._simulate()
+		names, count = self.left_out
+		self.left_out = (sorted(set(names) | set(waiting)), count)
 		# apt removes what conflicts with the targets, and merge() runs it
 		# with -y, so this is the only place anybody can be told: `emerge -a
 		# postfix` listed postfix, asked, and took exim4 away unmentioned.
@@ -5408,7 +5424,7 @@ class AptBackend:
 		# conffiles that must be archived as the new ancestor, and anything
 		# dpkg parked has to be announced. A partial install is exactly when
 		# you need to be told there are config files waiting.
-		archive_settled(conf, [m[0] for m in merges])
+		archive_settled(conf, [bare(m[0]) for m in merges])
 		pending_notice(conf)
 		if rc != 0:
 			eblock("emerge failed; see output above." + resume_hint())
@@ -5447,6 +5463,21 @@ class AptBackend:
 			       f"depend on this. Use -p to list them, or -a to confirm.")
 			sys.exit(1)
 		return removals
+
+	@staticmethod
+	def _held():
+		"""Names apt-mark has on hold: foreign ones as foo:i386, like ours."""
+		return {l.strip() for l in
+		        capture(["apt-mark", "showhold"]).stdout.splitlines()
+		        if l.strip()}
+
+	identify = staticmethod(installed_as)
+
+	def takes_along(self, name):
+		"""What apt would remove together with one installed package."""
+		r = capture(["apt-get", "-s", "-qq", "remove", name])
+		return [n for n, _ in apt_removals(r.stdout, self._installed_version)
+		        if n != name]
 
 	def depclean_candidates(self):
 		r = capture(["apt-get", "-s", "-qq", "autoremove"])
@@ -8970,13 +9001,11 @@ def update_notes(be, deep):
     old, and had 78 updates each; another had one apt was holding back."""
 	names, left = be.left_out
 	if names:
-		held = {l.split(":")[0] for l in
-		        capture(["apt-mark", "showhold"]).stdout.split()}
+		held = be._held()
 		ewarn(f"{len(names)} update(s) kept back:")
 		for n in names:
-			ewarn(f"  {n}" + (" (on hold)" if n.split(":")[0] in held
-			                  else ""))
-		if not held.issuperset(n.split(":")[0] for n in names):
+			ewarn(f"  {n}" + (" (on hold)" if n in held else ""))
+		if not held.issuperset(names):
 			ewarn("Upgrading one by name, `emerge -pu <package>`, shows what "
 			      "stands in its way.")
 	if left > len(names) and not deep and not be.exclude:
