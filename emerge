@@ -89,6 +89,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import weakref
 
 try:
 	import lzma                       # may be absent on minimal builds
@@ -3741,7 +3742,7 @@ class Verifier:
 			      "(install gpgv, or pass --no-verify to silence this).")
 		self._rings = {}          # signed_by -> keyring path or None
 		self._releases = {}       # (base, suite) -> verified text or None
-		self._tmp = []
+		self._tmp = None          # finalizer for the scratch directory
 		self._warned = set()
 		self.checked = 0
 
@@ -3755,19 +3756,23 @@ class Verifier:
 			ewarn(msg)
 
 	def _tmpfile(self, data, suffix):
-		fd, path = tempfile.mkstemp(prefix="emerge-verify-", suffix=suffix)
+		# One directory, removed when this object goes or the program exits,
+		# whoever forgets close(): ancestor recovery never called it, and
+		# an interrupted --sync could not, so each left its keyrings and
+		# Release files in /tmp.
+		if self._tmp is None:
+			path = tempfile.mkdtemp(prefix="emerge-verify-")
+			self._tmp = weakref.finalize(self, shutil.rmtree, path, True)
+			self._tmpdir = path
+		fd, path = tempfile.mkstemp(suffix=suffix, dir=self._tmpdir)
 		with os.fdopen(fd, "wb") as f:
 			f.write(data)
-		self._tmp.append(path)
 		return path
 
 	def close(self):
-		for path in self._tmp:
-			try:
-				os.unlink(path)
-			except OSError:
-				pass
-		self._tmp = []
+		if self._tmp is not None:
+			self._tmp()
+			self._tmp = None
 
 	def keyring(self, signed_by=None):
 		"""Path to a binary keyring holding the keys trusted for a source.

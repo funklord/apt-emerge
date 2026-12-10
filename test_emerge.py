@@ -8633,6 +8633,15 @@ class TestVerifier(unittest.TestCase):
 		v.close()
 		self.assertFalse(os.path.exists(path))
 
+	def test_scratch_goes_with_the_verifier_when_nobody_closes_it(self):
+		"""Ancestor recovery never closed its verifier, so every config
+        review left a keyring and a Release file in /tmp."""
+		v = self.mod.Verifier(True)
+		scratch = os.path.dirname(v._tmpfile(b"data", ".gpg"))
+		self.assertIn("emerge-verify-", scratch)
+		del v
+		self.assertFalse(os.path.exists(scratch))
+
 	def test_missing_gpgv_disables_verification(self):
 		self.patch(self.mod.shutil, "which", lambda n: None)
 		v = self.mod.Verifier(True)
