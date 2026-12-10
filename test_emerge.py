@@ -1923,12 +1923,15 @@ class TestBuildDepMarks(unittest.TestCase):
 
 	def test_every_installing_build_dep_marks_auto(self):
 		with open(os.path.join(HERE, "emerge"), encoding="utf-8") as f:
-			calls = re.findall(r'capture\(\["apt-get",[^\]]*"build-dep"', f.read())
-		installing = [c for c in calls if '"-s"' not in c]
-		self.assertGreaterEqual(len(installing), 3)
-		for c in installing:
+			source = f.read()
+		calls = re.findall(r'_apt_change\(\[[^\]]*"build-dep"', source)
+		self.assertGreaterEqual(len(calls), 3)
+		for c in calls:
 			with self.subTest(call=c):
 				self.assertIn("*BUILD_DEP_AUTO", c)
+		# and none goes round the helper
+		for c in re.findall(r'\["apt-get",[^\]]*"build-dep"', source):
+			self.assertIn('"-s"', c)
 		self.assertEqual(em.BUILD_DEP_AUTO,
 		                 ("-o", "APT::Get::Build-Dep-Automatic=true"))
 
@@ -4293,6 +4296,63 @@ class TestMergeShowsWhatItRemoves(unittest.TestCase):
 		self.manual = {"exim4-base"}
 		self.assertNotIn("REMOVED", self.emerge("-f", "postfix"))
 		self.assertEqual(len(self.merged), 1)
+
+
+class TestBuildChangesAreShown(unittest.TestCase):
+	"""A source build installs its build dependencies and its product through
+    a captured `apt-get -y`. One -dev package replaces another that way
+    (libcurl4-gnutls-dev takes libcurl4-openssl-dev away), and a debconf or
+    conffile question would wait on output nobody can see."""
+
+	def setUp(self):
+		self.mod = load()
+		self.mod.eerror = lambda m: None
+		self.be = self.mod.AptBackend()
+		self.be._manual_set = lambda: {"libcurl4-openssl-dev"}
+		self.calls = []
+
+		class R:
+			returncode, stderr = 0, ""
+			stdout = "Remv libcurl4-openssl-dev [8.14]\n"
+		self.mod.capture = lambda cmd, env=None: (
+		    self.calls.append((cmd, env)), R)[1]
+
+	def change(self, **opts):
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.be._apt_change(["build-dep", "x"],
+			                    dict({"ask": False, "pretend": False}, **opts),
+			                    "failed")
+		return out.getvalue()
+
+	def real_runs(self):
+		return [(c, e) for c, e in self.calls if "-s" not in c]
+
+	def test_a_selected_package_stops_the_build(self):
+		with self.assertRaises(SystemExit):
+			self.change()
+		self.assertEqual(self.real_runs(), [])
+
+	def test_ask_is_asked_here_since_no_plan_could_show_it(self):
+		self.mod.ask_continue = lambda verb="merge": False
+		with self.assertRaises(SystemExit):
+			self.change(ask=True)
+		self.assertEqual(self.real_runs(), [])
+		self.mod.ask_continue = lambda verb="merge": True
+		self.assertIn("libcurl4-openssl-dev", self.change(ask=True))
+		self.assertEqual(len(self.real_runs()), 1)
+
+	def test_what_the_plan_showed_is_not_asked_twice(self):
+		self.be.agreed = {"libcurl4-openssl-dev"}
+		self.mod.ask_continue = lambda verb="merge": self.fail("asked twice")
+		self.change(ask=True)
+
+	def test_nothing_can_stop_to_ask(self):
+		self.be.agreed = {"libcurl4-openssl-dev"}
+		self.change()
+		[(cmd, env)] = self.real_runs()
+		self.assertIn("Dpkg::Options::=--force-confold", cmd)
+		self.assertEqual((env or {}).get("DEBIAN_FRONTEND"),
+		                 "noninteractive")
 
 
 class TestDpkgBackendDrivesDpkg(unittest.TestCase):

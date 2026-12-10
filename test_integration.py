@@ -1753,7 +1753,8 @@ binary: binary-indep
 		        for n, st in self.m.installed_state().items()}
 
 	def opts(self, **kw):
-		o = {"buildpkgonly": False, "oneshot": False, "fetchonly": False}
+		o = {"buildpkgonly": False, "oneshot": False, "fetchonly": False,
+		     "ask": False, "pretend": False}
 		o.update(kw)
 		return o
 

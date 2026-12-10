@@ -2718,6 +2718,13 @@ apt pulled in by itself gives way, as Portage's soft blocks do. Refusing
 every removal was rejected: an unattended `emerge -uD @world` would stop on
 each library transition, which is what dist-upgrade is for.
 
+A `-b` build had the same hole in its `build-dep` and in installing what it
+built, plus a second one: both run captured without `noninteractive` or
+`--force-confold`, so a debconf or conffile question waited where nobody
+could see it. `_apt_change()` is the one way a build changes the system now.
+It simulates first, because a registry build's dependencies are known only
+once its source is unpacked, after the plan was shown.
+
 ## A green check is not evidence until you know what it checked
 
 The parity lesson above came from diffing two implementations. This one came

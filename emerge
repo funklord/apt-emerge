@@ -3248,6 +3248,27 @@ def removals_need_consent(removals, selected):
 	return [f"This would remove {', '.join(chosen)}, which you selected.",
 	        "Use -a to confirm it, or --deselect what may go."]
 
+def show_removals(be, removals, opts, about_to_ask=False):
+	"""List what a merge removes and stop where nobody agreed to it. Shown
+    without -p, -a or -v too: nothing else a merge does destroys anything.
+    `about_to_ask` says the caller puts its own question next."""
+	if not removals:
+		return
+	selected = be._manual_set()
+	print_removals(removals, selected)
+	if opts["pretend"]:
+		return
+	if opts["ask"]:
+		if not about_to_ask and not ask_continue():
+			print("\nQuitting."); sys.exit(1)
+	else:
+		refusal = removals_need_consent(removals, selected)
+		for line in refusal:
+			eerror(line)
+		if refusal:
+			sys.exit(1)
+	be.agreed |= {n for n, _ in removals}
+
 def print_unmerge_list(removals, requested=None):
 	"""removals: [(name, version)] -- everything that will actually go.
 
@@ -4738,6 +4759,7 @@ class AptBackend:
 
 	def __init__(self):
 		self.removals = []     # what the planned merge would take away
+		self.agreed = set()    # removals already shown, and let through
 		self._action = None    # remembered apt-get action for merge()
 		self._merges = []
 
@@ -5092,6 +5114,10 @@ class AptBackend:
 			if r.returncode != 0:
 				raise RuntimeError((r.stderr or r.stdout).strip()
 				                   .replace("E: ", ""))
+			self.removals += [
+			    gone for gone in apt_removals(r.stdout,
+			                                  self._installed_version)
+			    if gone not in self.removals]
 			for line in r.stdout.splitlines():
 				m = re.match(r"^Inst ([^\s:]+)(?::\S+)?(?: \[([^\]]+)\])? \((\S+) ", line)
 				if m and m.group(1) not in seen:
@@ -5161,11 +5187,8 @@ class AptBackend:
 			print(f"\n{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
 			einfo(f"Installing build dependencies for {atom} "
 			      f"(oneshot: --depclean removes them again)...")
-			r = capture(["apt-get", "-y", *BUILD_DEP_AUTO, "build-dep", atom])
-			if r.returncode != 0:
-				print(r.stderr, file=sys.stderr)
-				efail(f"build-dep failed for {atom}")
-				sys.exit(1)
+			self._apt_change([*BUILD_DEP_AUTO, "build-dep", atom], opts,
+			                 f"build-dep failed for {atom}")
 			portage_dir = os.path.join(PORTAGE_TMPDIR, f"{atom}-{srcver}")
 			workdir = os.path.join(portage_dir, "work")
 			shutil.rmtree(portage_dir, ignore_errors=True)
@@ -5204,6 +5227,28 @@ class AptBackend:
 		if installed:
 			archive_settled(conf, installed)
 		pending_notice(conf)
+
+	def _apt_change(self, args, opts, failure):
+		"""`apt-get -y args` in the middle of a build, whose output is
+		captured: so nothing may ask a question (a debconf or conffile
+		prompt would wait where nobody can see it), and what it removes is
+		put to the user first -- build-dep takes away one -dev package to
+		install another, and a pypi- or cargo- build's dependencies are
+		known only once its source is unpacked, after the plan was shown."""
+		sim = capture(["apt-get", "-s", "-qq", *args])
+		if sim.returncode == 0:
+			show_removals(self, [
+			    (n, v) for n, v in
+			    apt_removals(sim.stdout, self._installed_version)
+			    if n not in self.agreed], opts)
+		r = capture(["apt-get", "-y",
+		             "-o", "Dpkg::Options::=--force-confold",
+		             "-o", "Dpkg::Options::=--force-confdef", *args],
+		            env=dpkg_env())
+		if r.returncode != 0:
+			print(r.stderr, file=sys.stderr)
+			efail(failure)
+			sys.exit(1)
 
 	def _compile_and_merge(self, atom, newver, srcdir, workdir, env, use,
 	                       opts, pv, i, total):
@@ -5245,12 +5290,8 @@ class AptBackend:
 		if target is None:
 			efail(f"no .deb named {atom} among the products")
 			sys.exit(1)
-		r = capture(["apt-get", "-y", "install",
-		             os.path.join(BINPKGS, target)])
-		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
-			efail(f"install failed for {atom}")
-			sys.exit(1)
+		self._apt_change(["install", os.path.join(BINPKGS, target)], opts,
+		                 f"install failed for {atom}")
 		print(f"{ARROW} Installing ({i} of {total}) {BGREEN(pv)}")
 		print(f"{ARROW} Completed ({i} of {total}) {BGREEN(pv)}")
 		return True
@@ -5371,11 +5412,8 @@ class AptBackend:
 		print(f"{ARROW} Source unpacked in {srcdir}")
 		einfo(f"Installing build dependencies for {package} "
 		      f"(oneshot: --depclean removes them again)...")
-		r = capture(["apt-get", "-y", *BUILD_DEP_AUTO, "build-dep", srcdir])
-		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
-			efail(f"build-dep failed for {package}")
-			sys.exit(1)
+		self._apt_change([*BUILD_DEP_AUTO, "build-dep", srcdir], opts,
+		                 f"build-dep failed for {package}")
 		return self._compile_and_merge(package, newver, srcdir, workdir, env,
 		                               use, opts, pv, i, total)
 
@@ -5406,11 +5444,8 @@ class AptBackend:
 		print(f"{ARROW} Source unpacked in {srcdir}")
 		einfo(f"Installing build dependencies for {package} "
 		      f"(oneshot: --depclean removes them again)...")
-		r = capture(["apt-get", "-y", *BUILD_DEP_AUTO, "build-dep", srcdir])
-		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
-			efail(f"build-dep failed for {package}")
-			sys.exit(1)
+		self._apt_change([*BUILD_DEP_AUTO, "build-dep", srcdir], opts,
+		                 f"build-dep failed for {package}")
 		return self._compile_and_merge(package, newver, srcdir, workdir, env,
 		                               use, opts, pv, i, total)
 
@@ -5452,11 +5487,8 @@ class AptBackend:
 		print(f"{ARROW} Source prepared in {srcdir}")
 		einfo(f"Installing build dependencies for {package} "
 		      f"(oneshot: --depclean removes them again)...")
-		r = capture(["apt-get", "-y", *BUILD_DEP_AUTO, "build-dep", srcdir])
-		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
-			efail(f"build-dep failed for {package}")
-			sys.exit(1)
+		self._apt_change([*BUILD_DEP_AUTO, "build-dep", srcdir], opts,
+		                 f"build-dep failed for {package}")
 		return self._compile_and_merge(package, newver, srcdir, workdir, env,
 		                               use, opts, pv, i, total)
 
@@ -5630,11 +5662,8 @@ class AptBackend:
 		print(f"{ARROW} Source unpacked in {srcdir}")
 		einfo(f"Installing build dependencies for {package} "
 		      f"(oneshot: --depclean removes them again)...")
-		r = capture(["apt-get", "-y", *BUILD_DEP_AUTO, "build-dep", srcdir])
-		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
-			efail(f"build-dep failed for {package}")
-			sys.exit(1)
+		self._apt_change([*BUILD_DEP_AUTO, "build-dep", srcdir], opts,
+		                 f"build-dep failed for {package}")
 		if meta["requires_dist"] is None:
 			# The environment debian/rules exports, for the same backend.
 			environ = dict(os.environ,
@@ -7863,6 +7892,7 @@ def main(argv):
 			print("\nThese are the packages that would be merged, "
 			      "in order:\n")
 			print_merge_list(merges, opts["verbose"])
+		show_removals(be, be.removals, opts, about_to_ask=True)
 		if opts["pretend"]:
 			return
 		if opts["ask"] and not ask_continue():
@@ -7971,15 +8001,8 @@ def _finish_merge(be, merges, pkgs, opts):
 	if opts["pretend"] or opts["ask"] or opts["verbose"]:
 		print("\nThese are the packages that would be merged, in order:\n")
 		print_merge_list(merges, opts["verbose"])
-	if removals and not opts["fetchonly"]:
-		# Shown without -p, -a or -v too: nothing else here destroys anything.
-		selected = be._manual_set()
-		print_removals(removals, selected)
-		refusal = removals_need_consent(removals, selected)
-		if refusal and not opts["ask"] and not opts["pretend"]:
-			for line in refusal:
-				eerror(line)
-			sys.exit(1)
+	if not opts["fetchonly"]:
+		show_removals(be, removals, opts, about_to_ask=True)
 	if opts["pretend"]:
 		return
 	if opts["ask"] and not ask_continue():
