@@ -1069,6 +1069,8 @@ class TestSourceShapes(unittest.TestCase):
 			                              "bin": {"a": 3}})}),
 		]
 		for n, (reader, named, files) in enumerate(cases):
+			if named.endswith(".toml") and sys.version_info < (3, 11):
+				continue                # refused for want of tomllib first
 			tree = os.path.join(root, f"x-{n}")
 			os.makedirs(tree)
 			for path, text in files.items():
@@ -6299,6 +6301,20 @@ class TestInfo(unittest.TestCase):
 		self.mod.pick_backend = refuse
 		self.mod.need_root = refuse
 		self.info("--info")
+
+
+class TestSearchWithoutADescription(unittest.TestCase):
+	def test_a_stanza_with_none_is_listed(self):
+		"""Policy requires the field and a home-made repository forgets it;
+        the first line of nothing was an IndexError."""
+		mod = load()
+		be = mod.DpkgBackend(pretend=True)
+		be._load_index = lambda: None
+		be.pkgs = {"bare": {"Package": "bare", "Version": "1"}}
+		mod.installed_state = lambda: {}
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			be.search(["bare"], False)
+		self.assertIn("bare", out.getvalue())
 
 
 class TestSearchPatterns(unittest.TestCase):
