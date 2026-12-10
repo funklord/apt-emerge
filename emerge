@@ -4245,7 +4245,7 @@ class DpkgBackend:
 	name = "dpkg"
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	purge = False
-	left_out = ([], 0)                 # nothing is held back here
+	left_out = ([], 0)                 # set members on hold, by resolve()
 	takes_along = None                 # this backend knows one architecture
 	cache_lock = staticmethod(contextlib.nullcontext)
 
@@ -4713,6 +4713,16 @@ class DpkgBackend:
 			# full dependency closure of the sets (Gentoo -uD @world)
 			worklist = atoms + sorted(self._dep_closure(inst, set(set_members)))
 
+		# dpkg upgrades a held package it is handed without a word, so the
+		# hold is kept here, with the answers the apt backend gives.
+		held = self._held(inst)
+		waiting = sorted(
+		    n for n in held.intersection(worklist) if n not in atoms
+		    and n in self.pkgs
+		    and vercmp(self.pkgs[n]["Version"], inst[n]["Version"]) > 0)
+		self.left_out = (waiting, len(waiting))
+		worklist = [n for n in worklist if n in atoms or n not in held]
+
 		if self.exclude:
 			worklist = [n for n in worklist if not excluded(n, self.exclude)]
 			atoms = [a for a in atoms if a in worklist]
@@ -4730,7 +4740,19 @@ class DpkgBackend:
 			              if st["Package"] not in worklist]
 			merges = [m for m in merges if m[0] not in worklist]
 		refuse_excluded(self.exclude, merges)
+		on_hold = sorted(held.intersection(
+		    m[0] for m in merges if m[2] and m[1] != m[2]))
+		if on_hold:
+			raise RuntimeError(
+			    f"on hold: {', '.join(on_hold)}. `echo {on_hold[0]} install | "
+			    f"dpkg --set-selections` lets it go.")
 		return merges
+
+	@staticmethod
+	def _held(inst=None):
+		"""Names on hold, which dpkg keeps as the first word of a status."""
+		return {n for n, st in (inst or installed_state()).items()
+		        if st.get("Status", "").startswith("hold ")}
 
 	def plan_stanzas(self, merges):
 		"""{name: stanza} at the versions planned, for --tree."""

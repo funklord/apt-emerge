@@ -2819,7 +2819,9 @@ alone. The dpkg backend still knows one architecture, by decision.
 
 A set's members on hold are left out of the request and reported: named on
 apt's command line, one with an update made apt refuse the whole of
-`emerge -u @world`, after a simulation that had accepted it.
+`emerge -u @world`, after a simulation that had accepted it. The dpkg
+backend keeps `dpkg --set-selections` holds the same way, since dpkg itself
+upgrades a held package it is handed and says nothing.
 
 ### A release can ask not to be used (2026-12-10)
 

@@ -496,6 +496,30 @@ class DpkgBackendEndToEnd(Narrated):
 			r = self.sh("dpkg", f"--root={self.sysroot}", "--audit")
 			self.assertEqual(r.stdout, "")
 
+	def test_a_dpkg_hold_is_kept(self):
+		"""dpkg unpacks a held package it is handed without a word, so the
+        hold is ours to honour where there is no apt to."""
+		self.release(("emtest-lib", "1.0", {}), ("emtest-app", "1.0", {}))
+		self.merge(["emtest-lib", "emtest-app"])
+		r = subprocess.run(
+		    ["dpkg", f"--root={self.sysroot}", "--force-not-root",
+		     f"--log={self.dir}/dpkg.log", "--set-selections"],
+		    input="emtest-lib hold\n", capture_output=True, text=True,
+		    env=self.env)
+		self.assertEqual(r.returncode, 0, r.stderr)
+		self.release(("emtest-lib", "2.0", {}), ("emtest-app", "2.0", {}),
+		             ("emtest-new", "1.0", {"depends": "emtest-lib (>= 2)"}))
+		for deep in (False, True):
+			self.merge(["@world"], update=True, deep=deep)
+			self.assertEqual(self.installed(), {
+			    "emtest-lib": "1.0", "emtest-app": "2.0"})
+		be = self.m.DpkgBackend()
+		be.resolve(["@world"], update=True)
+		self.assertEqual(be.left_out[0], ["emtest-lib"])
+		for atom in ("emtest-lib", "emtest-new"):
+			with self.assertRaisesRegex(RuntimeError, "on hold: emtest-lib"):
+				self.merge([atom], update=True)
+
 	def test_a_package_the_merge_breaks_is_upgraded_along(self):
 		self.release(("emtest-old", "1.0", {}))
 		self.merge(["emtest-old"])
