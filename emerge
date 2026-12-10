@@ -7526,6 +7526,10 @@ Actions:
 One action per run: naming two is refused rather than silently doing
 whichever comes first. --help, --version and --info answer and exit.
 
+   --config      Runs a package's configuration again, after it has been
+                 installed: `emerge --config tzdata` is
+                 `dpkg-reconfigure tzdata`.
+
    --depclean (-c)
                  Cleans the system by removing packages that are not
                  associated with explicitly merged packages. Depclean works
@@ -7590,6 +7594,9 @@ whichever comes first. --help, --version and --info answer and exit.
                  shipped with fetched (apt cache, an enabled repo, or
                  snapshot.debian.org, verified against the keys your
                  sources pin); recover-ancestor=no turns that off.
+
+   --list-sets   Prints the sets that can be named: @selected, @system and
+                 @world.
 
    --search (-s) Searches for matches of the supplied string in the synced
                  tree. The search string is a case-insensitive regular
@@ -7677,6 +7684,11 @@ Options:
                  for updates: `emerge -uD @world` is the full system
                  upgrade, and on the apt backend it maps to
                  `apt-get dist-upgrade`.
+
+   --changelog (-l)
+                 With --pretend, --ask or --verbose, print the Debian
+                 changelog entries each upgrade in the plan would bring,
+                 fetched with `apt-get changelog`. Apt backend only.
 
    --jobs=<n> (-j<n>)
                  Compile a source build (-b/-B) with <n> parallel jobs:
@@ -7828,13 +7840,15 @@ LONG_FLAGS = {"--ask": "a", "--verbose": "v", "--pretend": "p", "--update": "u",
               "--searchdesc": "S", "--unmerge": "C", "--fetchonly": "f",
               "--oneshot": "1", "--deselect": "W", "--depclean": "c",
               "--buildpkg": "b", "--buildpkgonly": "B",
-              "--noreplace": "n", "--onlydeps": "o", "--tree": "t"}
+              "--noreplace": "n", "--onlydeps": "o", "--tree": "t",
+              "--changelog": "l"}
 
 FLAG_OPTS = {"a": "ask", "v": "verbose", "p": "pretend", "u": "update",
              "D": "deep", "s": "search", "S": "searchdesc", "C": "unmerge",
              "f": "fetchonly", "1": "oneshot", "c": "depclean",
              "W": "deselect", "b": "buildpkg", "B": "buildpkgonly",
-             "n": "noreplace", "o": "onlydeps", "t": "tree"}
+             "n": "noreplace", "o": "onlydeps", "t": "tree",
+             "l": "changelog"}
 
 # Options Portage users type every day that ask for what already happens here
 # (repository packages are binary: -k, -g) or for something Debian has no
@@ -8068,6 +8082,57 @@ def show_info(backend_flag):
 	    else "none detected")
 
 
+def changelog_since(text, old):
+	"""The entries of a Debian changelog newer than version `old`. A release
+    is a header line of its own, newest first, so reading stops at the first
+    one already installed; a binNMU's `+bN` has no entry and sorts right."""
+	out = []
+	for line in text.splitlines():
+		m = re.match(r"^\S+ \(([^)\s]+)\) .*;", line)
+		if m and vercmp(m[1], old) <= 0:
+			break
+		out.append(line)
+	return "\n".join(out).strip()
+
+def print_changelogs(be, merges):
+	"""--changelog: what each upgrade in the plan brings, once per source
+    package, since its binaries share one changelog."""
+	stanzas = be.plan_stanzas(merges)
+	groups = {}
+	for name, new, old, *_ in merges:
+		if old and vercmp(new, old) > 0:
+			source = stanzas.get(name, {}).get("Source", name).split()[0]
+			groups.setdefault((source, old), []).append((name, new))
+	for (source, old), members in sorted(groups.items()):
+		names = ", ".join(n for n, _ in members)
+		print(f"\n{GREEN('*')}  {BGREEN(source)} since {old}"
+		      + (f" ({names})" if names != source else ""))
+		r = capture(["apt-get", "-qq", "changelog", "=".join(members[0])])
+		if r.returncode != 0:
+			ewarn("no changelog: "
+			      + ((r.stderr.strip().splitlines() or ["not available"])[-1]
+			         .replace("E: ", "")))
+			continue
+		print(changelog_since(r.stdout, old)
+		      or "no entry: the same source, rebuilt")
+
+def configure_packages(names, pretend):
+	"""--config: the step a package offers for after its installation, which
+    on Debian is asking its debconf questions again."""
+	inst = installed_state()
+	missing = [n for n in names if n not in inst]
+	if missing:
+		eerror(f"not installed: {', '.join(missing)}"); sys.exit(1)
+	if pretend:
+		print(f"{ARROW} Would run dpkg-reconfigure {' '.join(names)}"); return
+	need_root()
+	if not shutil.which("dpkg-reconfigure"):
+		eerror("dpkg-reconfigure not found; it comes with debconf.")
+		sys.exit(1)
+	rc = run(["dpkg-reconfigure"] + names).returncode
+	if rc:
+		sys.exit(rc)
+
 def backend_name(forced):
 	"""Which backend would be used, without constructing it.
 
@@ -8098,7 +8163,8 @@ def main(argv):
 	                           "unmerge", "depclean", "deselect", "sync",
 	                           "buildpkg", "buildpkgonly", "dispatch",
 	                           "no_dep_upgrade", "no_verify", "noreplace",
-	                           "onlydeps", "keep_going", "tree")}
+	                           "onlydeps", "keep_going", "tree", "changelog",
+	                           "config")}
 	pkgs, backend_flag = [], None
 	# Read --backend= before the loop, not during it. `--info` and `-V`
 	# answer and return from inside the loop, so with the flag read in
@@ -8132,6 +8198,10 @@ def main(argv):
 			opts["sync"] = True; continue
 		if arg.endswith("=n") and arg[:-2] in YES_NO_OPTS:
 			opts[YES_NO_OPTS[arg[:-2]]] = False; continue
+		if arg == "--config":
+			opts["config"] = True; continue
+		if arg == "--list-sets":
+			print("selected\nsystem\nworld"); return
 		if arg == "--keep-going":
 			opts["keep_going"] = True; continue
 		if arg.startswith("--exclude="):
@@ -8242,6 +8312,7 @@ def main(argv):
 	    ("--deselect", opts["deselect"]),
 	    ("--unmerge", opts["unmerge"]),
 	    ("--dispatch-conf", opts["dispatch"]),
+	    ("--config", opts["config"]),
 	    ("--buildpkg", opts["buildpkg"] or opts["buildpkgonly"]),
 	) if on]
 	if len(actions) > 1:
@@ -8261,6 +8332,11 @@ def main(argv):
 			eerror(line)
 		sys.exit(1)
 	pkgs = translated
+
+	if opts["config"]:
+		if not pkgs:
+			eerror("no targets given."); sys.exit(1)
+		configure_packages(pkgs, opts["pretend"]); return
 
 	if opts["dispatch"]:
 		dispatch_conf(opts); return
@@ -8550,6 +8626,11 @@ def _finish_merge(be, merges, pkgs, opts):
 			print("\nThese are the packages that would be merged, "
 			      "in order:\n")
 			print_merge_list(merges, opts["verbose"])
+		if opts["changelog"]:
+			if be.name == "apt":
+				print_changelogs(be, merges[:len(merges) - len(pypi)])
+			else:
+				ewarn("--changelog needs the apt backend.")
 	if not opts["fetchonly"]:
 		show_removals(be, removals, opts, about_to_ask=True)
 	if opts["pretend"]:

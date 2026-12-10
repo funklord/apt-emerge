@@ -4190,6 +4190,80 @@ class TestMergeTree(unittest.TestCase):
 		self.assertIn("]   lib-1\n", out.getvalue())
 
 
+class TestChangelog(unittest.TestCase):
+	TEXT = ("tree (2.2.1-1) unstable; urgency=medium\n\n  * new (2.2.1);\n\n"
+	        " -- A <a@b>  Tue, 26 Nov 2024 21:06:37 +0100\n\n"
+	        "tree (2.2.0-1) unstable; urgency=medium\n\n  * older\n\n"
+	        " -- A <a@b>  Mon, 25 Nov 2024 21:06:37 +0100\n")
+
+	def test_only_what_is_newer(self):
+		got = em.changelog_since(self.TEXT, "2.2.0-1")
+		self.assertIn("* new", got)
+		self.assertNotIn("older", got)
+		self.assertIn("older", em.changelog_since(self.TEXT, "2.1-1"))
+
+	def test_a_rebuild_has_no_entry(self):
+		self.assertEqual(em.changelog_since(self.TEXT, "2.2.1-1"), "")
+		self.assertEqual(em.changelog_since(self.TEXT, "2.2.1-1+b1"), "")
+
+	def test_binaries_of_one_source_are_asked_about_once(self):
+		mod = load()
+		asked = []
+
+		class R:
+			returncode, stderr, stdout = 0, "", self.TEXT
+		mod.capture = lambda cmd, env=None: (asked.append(cmd[-1]), R)[1]
+
+		class Be:
+			@staticmethod
+			def plan_stanzas(merges):
+				return {n: {"Source": "tree (2.2.1-1)"}
+				        for n in ("tree-bin", "tree-data")}
+		rows = [(n, "2.2.1-1", "2.2.0-1", 0, "ebuild", "")
+		        for n in ("tree-bin", "tree-data")]
+		rows += [("fresh", "1", None, 0, "ebuild", ""),
+		         ("same", "1", "1", 0, "ebuild", "")]
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			mod.print_changelogs(Be, rows)
+		self.assertEqual(asked, ["tree-bin=2.2.1-1"])
+		self.assertIn("(tree-bin, tree-data)", out.getvalue())
+
+
+class TestConfigAction(unittest.TestCase):
+	def setUp(self):
+		self.mod = load()
+		self.mod.need_root = lambda: None
+		self.mod.eerror = lambda m: None
+		self.mod.installed_state = lambda: {"tzdata": {"Version": "1"}}
+		self.ran = []
+
+		class R:
+			returncode = 0
+		self.mod.run = lambda cmd, **kw: (self.ran.append(cmd), R)[1]
+		which = self.mod.shutil.which
+		self.addCleanup(setattr, self.mod.shutil, "which", which)
+		self.mod.shutil.which = lambda n: "/usr/sbin/" + n
+
+	def emerge(self, *argv):
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.mod.main(list(argv))
+		return out.getvalue()
+
+	def test_it_reconfigures(self):
+		self.emerge("--config", "sys-libs/tzdata")
+		self.assertEqual(self.ran, [["dpkg-reconfigure", "tzdata"]])
+
+	def test_pretend_and_a_missing_package_run_nothing(self):
+		self.emerge("-p", "--config", "tzdata")
+		with self.assertRaises(SystemExit):
+			self.emerge("--config", "nosuch")
+		self.assertEqual(self.ran, [])
+
+	def test_list_sets(self):
+		self.assertEqual(self.emerge("--list-sets").split(),
+		                 ["selected", "system", "world"])
+
+
 class TestNamedDepclean(unittest.TestCase):
 	"""`emerge --depclean foo` is Portage's safe -C: foo goes if nothing
     installed needs it, and nothing else does. The name used to be ignored,

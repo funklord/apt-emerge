@@ -46,6 +46,10 @@ ran the depclean and dropped the removal.
 .BR --help ", " --version " and " --info
 answer and exit without acting.
 .TP
+.B --config
+Run a package's configuration again after it has been installed, with
+.BR dpkg-reconfigure (8).
+.TP
 .BR --depclean ", " -c
 Remove packages that are not part of the dependency tree of the
 .B @world
@@ -99,6 +103,9 @@ understood. Answers and exits without touching anything.
 Review and merge config files left pending by a merge. See
 .B CONFIG FILE MERGING
 below.
+.TP
+.B --list-sets
+Print the sets that can be named.
 .TP
 .BR --search ", " -s
 Search for a case-insensitive regular expression in package names.
@@ -337,6 +344,12 @@ Expanded display: per-package download sizes and a total.
 Skip signature checking during
 .B --sync
 on the dpkg backend.
+.TP
+.BR --changelog ", " -l
+With
+.BR --pretend ", " --ask " or " --verbose ,
+print the Debian changelog entries each upgrade in the plan would bring. On
+the apt backend only.
 .TP
 .BI --jobs= n\fR,\ \fB-j n
 Compile a source build with
