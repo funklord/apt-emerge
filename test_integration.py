@@ -505,6 +505,19 @@ class DpkgBackendEndToEnd(Narrated):
 		self.assertEqual(self.installed(),
 		                 {"emtest-old": "2.0", "emtest-new": "1.0"})
 
+	def test_the_old_side_of_a_conflict_is_unpacked_first(self):
+		"""new 2.0 cannot sit beside old 1.0, only beside old 2.0, and the
+        dependency puts new first. dpkg refuses to unpack it until old has
+        moved, which left the run half done."""
+		self.release(("emtest-old", "1.0", {}), ("emtest-new", "1.0", {}))
+		self.merge(["emtest-old", "emtest-new"])
+		self.release(("emtest-new", "2.0",
+		              {"Conflicts": "emtest-old (<< 2)"}),
+		             ("emtest-old", "2.0", {"depends": "emtest-new (>= 2)"}))
+		self.merge(["emtest-old"], update=True)
+		self.assertEqual(self.installed(),
+		                 {"emtest-old": "2.0", "emtest-new": "2.0"})
+
 	def test_a_conflict_the_installed_package_declares_is_seen(self):
 		"""Only the new package's own Conflicts were read, so this reached
         dpkg, which refused it with the run half done."""

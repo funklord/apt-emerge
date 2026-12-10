@@ -4065,6 +4065,34 @@ def plan_faults(inst, plan):
 				    f"which this merge would take away"))
 	return faults
 
+def unpack_order(seq, inst):
+	"""`seq`, [(stanza, deb)] in install order, with a package moved back
+    behind those whose *installed* version it conflicts with. Both may end
+    up installed, but dpkg will not unpack the one until the other has been
+    unpacked over. What a moved package pre-depends on moves with it."""
+	by_name = {st["Package"]: (st, deb) for st, deb in seq}
+	gives = DpkgBackend._inst_provides(inst)
+	out, seen = [], set()
+
+	def place(name):
+		if name in seen:
+			return
+		seen.add(name)
+		st = by_name[name][0]
+		for alts in parse_depends(st.get("Pre-Depends", "")):
+			for dn, _, _ in alts:
+				if dn in by_name:
+					place(dn)
+		for alts in parse_depends(st.get("Conflicts", "")):
+			for other in dep_givers(alts[0], inst, gives):
+				if other in by_name:
+					place(other)
+		out.append(by_name[name])
+
+	for st, _ in seq:
+		place(st["Package"])
+	return out
+
 def needed_by(inst, victims):
 	"""{victim: [installed packages that need it]}, for removing all of
     `victims` at once. A package is needed when a Depends or Pre-Depends of
@@ -4762,7 +4790,8 @@ class DpkgBackend:
 
 		# deps were appended after their dependents, so reversing the plan
 		# gives install order: dependencies first, targets last
-		seq = list(reversed(list(zip(self._plan, debs))))
+		seq = unpack_order(list(reversed(list(zip(self._plan, debs)))),
+		                   installed_state())
 		staged = False
 
 		def configure_all(what):

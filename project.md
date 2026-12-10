@@ -2761,10 +2761,10 @@ refuses. `name=version` atoms, which the help had always offered, work on
 this backend and with `--no-dep-upgrade` now; they were "no packages to
 satisfy".
 
-Still open: a versioned `Conflicts` between two upgrades in one plan needs
-the old one unpacked over first, and the unpack order does not see to that.
-Packages that have to coexist during an upgrade use `Breaks`, which dpkg
-handles by deconfiguring.
+Unpack order follows dependencies, except that a package goes behind one in
+the plan whose *installed* version it conflicts with (`unpack_order()`):
+dpkg refuses it until the other has been unpacked over, and stopped half way
+there.
 
 ## A green check is not evidence until you know what it checked
 
