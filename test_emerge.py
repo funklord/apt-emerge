@@ -6482,6 +6482,33 @@ class TestPortability(unittest.TestCase):
 
 	@unittest.skipIf(not hasattr(tokenize, "FSTRING_START"),
 	                 "f-string tokens need Python 3.12+ to inspect")
+	def test_no_f_string_field_reuses_its_quote(self):
+		"""PEP 701 again: f"{a["b"]}" is 3.12+, and ast.parse takes it at any
+        feature_version. It reached CI, whose 3.9 and 3.11 could not start
+        the program, and would have reached a bookworm machine."""
+		def reused(src):
+			open_quotes, bad = [], []
+			for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+				if tok.type in (tokenize.STRING, tokenize.FSTRING_START) \
+				   and open_quotes:
+					quote = tok.string.lstrip("rRbBuUfF")[0]
+					if any(q[0] == quote and len(q) == 1
+					       for q in open_quotes):
+						bad.append(tok.start[0])
+				if tok.type == tokenize.FSTRING_START:
+					open_quotes.append(tok.string.lstrip("rRfF"))
+				elif tok.type == tokenize.FSTRING_END:
+					open_quotes.pop()
+			return bad
+		self.assertEqual(reused('x = f"{a["b"]}"\n'), [1])
+		self.assertEqual(reused("x = f\"{a['b']}\" + \"c\"\n"), [])
+		for path in self.paths():
+			with self.subTest(file=os.path.basename(path)):
+				with open(path) as f:
+					self.assertEqual(reused(f.read()), [])
+
+	@unittest.skipIf(not hasattr(tokenize, "FSTRING_START"),
+	                 "f-string tokens need Python 3.12+ to inspect")
 	def test_no_f_string_field_spans_a_line_break(self):
 		"""A replacement field split across lines is PEP 701, i.e. 3.12+.
         ast.parse(feature_version=...) does NOT reject it -- that is handled

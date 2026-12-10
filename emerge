@@ -5712,7 +5712,7 @@ class AptBackend:
 			if m:
 				seen[0] += 1
 				print(f"{ARROW} Unmerging ({seen[0]} of {total}) "
-				      f"{RED(arch_name(m[1], m[2]) + "-" + m[3])}...")
+				      f"{RED(arch_name(m[1], m[2]) + '-' + m[3])}...")
 				return True
 			return False
 
