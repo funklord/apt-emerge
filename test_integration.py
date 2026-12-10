@@ -1058,6 +1058,9 @@ class AptBackendEndToEnd(Narrated):
 			be = self.m.AptBackend()
 			self.assertEqual(be.resolve(["@world"], update=True), [])
 			self.assertIn("emtest-other", be.left_out[0])
+		with self.subTest("one typed out is refused in the plan already"):
+			with self.assertRaisesRegex(RuntimeError, "on hold: emtest-oth"):
+				self.m.AptBackend().resolve(["emtest-other"], update=True)
 
 	def test_exclude_leaves_an_installed_package_alone(self):
 		self.two_generations()

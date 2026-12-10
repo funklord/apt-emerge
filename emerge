@@ -5514,6 +5514,14 @@ class AptBackend:
 		sizes = self._sizes([n for n, *_ in raw])
 		merges = [(n, new, old, sizes.get(n, 0), "ebuild", "")
 		          for n, new, old in raw]
+		on_hold = self._held().intersection(
+		    [m[0] for m in merges if m[2] and m[1] != m[2]]
+		    + [n for n, _ in self.removals]) if merges else ()
+		if on_hold:
+			# The simulation allows it and the run would not.
+			raise RuntimeError(
+			    f"on hold: {', '.join(sorted(on_hold))}. apt will not move "
+			    f"what `apt-mark hold` keeps; `apt-mark unhold` lets it go.")
 		if self.exclude:
 			refuse_excluded(self.exclude, merges, self.removals)
 		if no_dep_upgrade:
