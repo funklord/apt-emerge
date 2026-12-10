@@ -1037,6 +1037,11 @@ class AptBackendEndToEnd(Narrated):
 		self.emerge("emtest-app=1.0")
 		self.assertEqual(self.installed(), {"emtest-app": "1.0"})
 		self.assertIn("emtest-app", self.manual())
+		with self.subTest("and one below what is installed is a downgrade"):
+			self.emerge("emtest-app")
+			self.assertEqual(self.installed(), {"emtest-app": "2.0"})
+			self.emerge("emtest-app=1.0")
+			self.assertEqual(self.installed(), {"emtest-app": "1.0"})
 
 	def test_depclean_exclude_keeps_it_and_what_it_needs(self):
 		for name, dep in (("emtest-lib", None), ("emtest-app", "emtest-lib"),

@@ -5185,6 +5185,10 @@ class AptBackend:
 			# no -u: re-merge like Gentoo (reinstall current versions too).
 			# Nothing is held here: --reinstall would reinstall what is held.
 			self._action = ["install", "--reinstall"] + atoms + members
+		if any("=" in a for a in atoms):
+			# An older version typed out is a downgrade asked for, which apt
+			# otherwise refuses under -y; the plan marks it D.
+			self._action.insert(1, "--allow-downgrades")
 		stdout, raw = self._simulate()
 		if self.onlydeps:
 			# What apt would bring in for the targets, less the targets:
