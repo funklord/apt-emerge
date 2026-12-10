@@ -4693,6 +4693,56 @@ class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 		with contextlib.redirect_stdout(io.StringIO()):
 			self.be.merge([], [], {"fetchonly": False, "oneshot": oneshot})
 
+	def test_a_failed_merge_still_records_what_arrived(self):
+		"""Its postinst failed and --resume finished it, outside @world: the
+        next --depclean would have taken what was asked for by name."""
+		self.mod.eblock = lambda m: None
+		self.mod.etool = lambda m: None
+		scratch = _scratch()
+		os.makedirs(scratch)
+		status = os.path.join(scratch, "status")
+		with open(status, "w") as f:
+			f.write("Package: a\nStatus: install ok half-configured\n"
+			        "Version: 1\n\n"
+			        "Package: lib\nStatus: install ok installed\nVersion: 1\n")
+		self.mod.STATUS = status
+
+		class R:
+			stdout, stderr = "", "postinst failed"
+
+			def __init__(self, cmd):
+				self.returncode = int("--configure" in cmd)
+		self.mod.capture = lambda cmd, env=None: R(cmd)
+		plan = [{"Package": "a", "Version": "1"},
+		        {"Package": "lib", "Version": "1"}]
+		for oneshot, want in ((False, [{"a"}]), (True, [])):
+			wrote = []
+			self.be._plan, self.be._atoms = plan, ["a", "never-came"]
+			self.be._download = lambda: ["/d/a.deb", "/d/lib.deb"]
+			self.be._read_world = lambda: set()
+			self.be._write_world = wrote.append
+			with self.subTest(oneshot=oneshot), \
+			     contextlib.redirect_stdout(io.StringIO()), \
+			     self.assertRaises(SystemExit):
+				self.be.merge([], [], {"fetchonly": False,
+				                       "oneshot": oneshot})
+			self.assertEqual(wrote, want)
+
+	def test_the_state_is_read_as_a_word(self):
+		scratch = _scratch()
+		os.makedirs(scratch)
+		status = os.path.join(scratch, "status")
+		with open(status, "w") as f:
+			for state in ("installed", "half-installed", "not-installed",
+			              "triggers-pending", "unpacked", "config-files"):
+				f.write(f"Package: {state}\nStatus: install ok {state}\n"
+				        f"Version: 1\n\n")
+		self.mod.STATUS = status
+		self.assertEqual(set(self.mod.installed_state()),
+		                 {"installed", "triggers-pending"})
+		self.assertEqual({n for n, *_ in self.mod.unfinished_packages()},
+		                 {"half-installed", "triggers-pending", "unpacked"})
+
 	def test_a_pre_depends_is_configured_before_its_dependent_unpacks(self):
 		"""Reproduced against real dpkg: it refuses to *unpack* a package
         whose Pre-Depends is merely unpacked --

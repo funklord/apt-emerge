@@ -212,6 +212,12 @@ def efail(msg):
 	print(f"{RED('!!!')} {msg}", file=sys.stderr)
 
 
+def etool(text):
+	"""What a tool we ran said on stderr, in its own words."""
+	sys.stdout.flush()
+	print(text, file=sys.stderr)
+
+
 def eblock(msg):
 	"""Print a (possibly multi-line) error with !!! on every line, so a
     wrapped list stays readable and no line looks unmarked."""
@@ -3473,7 +3479,11 @@ def installed_state():
 	with open(STATUS, errors="replace") as f:
 		for st in parse_stanzas(f.read()):
 			status = st.get("Status", "")
-			if "installed" in status and "not-installed" not in status:
+			# The state is the last of three words. Matching "installed"
+			# anywhere took a half-installed package for a whole one, and
+			# one waiting on a trigger, which is whole, for an absent one.
+			if status.split()[-1:] in (["installed"], ["triggers-awaited"],
+			                           ["triggers-pending"]):
 				name = st["Package"]
 				arches.setdefault(name, []).append(st.get("Architecture", "?"))
 				inst[name] = st
@@ -4737,6 +4747,15 @@ class DpkgBackend:
 			"""Bail out, but not before recording the state of whatever did
             get installed and announcing any config files dpkg parked."""
 			archive_settled(conf, [st["Package"] for st in self._plan])
+			# What was asked for and did arrive, finished or not, or
+			# --resume completes a package that --depclean then takes.
+			# apt marks before it runs dpkg, for the same effect.
+			arrived = set(installed_state()) | {
+			    n for n, *_ in unfinished_packages()}
+			atoms = set(getattr(self, "_atoms", [])) & arrived
+			if atoms and not opts["oneshot"]:
+				with world_lock():
+					self._write_world(self._read_world() | atoms)
 			eblock(msg + resume_hint())
 			pending_notice(conf)
 			sys.exit(1)
@@ -4750,7 +4769,7 @@ class DpkgBackend:
 			r = capture(["dpkg", "--force-confold", "--force-confdef",
 			             "--configure", "-a"], env=dpkg_env())
 			if r.returncode != 0:
-				print(r.stderr, file=sys.stderr)
+				etool(r.stderr)
 				abort(what)
 
 		for i, (st, deb) in enumerate(seq, 1):
@@ -4769,7 +4788,7 @@ class DpkgBackend:
 			             "--unpack", "--auto-deconfigure", deb],
 			            env=dpkg_env())
 			if r.returncode != 0:
-				print(r.stderr, file=sys.stderr)
+				etool(r.stderr)
 				abort(f"unpack failed for {pv}")
 			staged = True
 		configure_all("configure phase failed")
@@ -4867,7 +4886,7 @@ class DpkgBackend:
 		r = capture(["dpkg", "-r"] + [p for p, _ in removals],
 		            env=dpkg_env())
 		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
+			etool(r.stderr)
 			efail("unmerge failed."); sys.exit(1)
 		with world_lock():
 			self._write_world(self._read_world() - {p for p, _ in removals})
@@ -5589,7 +5608,7 @@ class AptBackend:
 		r = run(["apt-get", "source", atom], cwd=workdir,
 		        capture_output=True)
 		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
+			etool(r.stderr)
 			efail(f"fetching source failed for {atom}")
 			sys.exit(1)
 		srcdir = next((os.path.join(workdir, d)
@@ -5647,7 +5666,7 @@ class AptBackend:
 		             "-o", "Dpkg::Options::=--force-confdef", *args],
 		            env=dpkg_env())
 		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
+			etool(r.stderr)
 			efail(failure)
 			sys.exit(1)
 
@@ -8281,7 +8300,7 @@ def resume(be, opts):
 	left = unfinished_packages()
 	if left:
 		if r.returncode != 0:
-			print(r.stderr, file=sys.stderr)
+			etool(r.stderr)
 		efail("still unfinished: " + ", ".join(
 		    f"{n} ({state})" for n, _, state in left))
 		sys.exit(1)
