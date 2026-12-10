@@ -50,7 +50,8 @@ Atoms are Debian package names. A Portage category is accepted and ignored
 (app-misc/sl means sl), since Debian has none. For an exact version use
 apt's spelling, sl=5.02-1+b1, rather than Portage's =sl-5.02-1+b1; version
 ranges have no command-line equivalent, and --no-dep-upgrade is what holds
-installed versions down. A path to a .deb is passed to apt as it stands.
+installed versions down. A path to a .deb installs that file, its dependencies
+coming from the repositories.
 
 Flags compose like Gentoo's:
 
@@ -4246,9 +4247,32 @@ class DpkgBackend:
 			fields = r.stdout.rstrip("\n")
 			fields += (f"\nFilename: {fn}"
 			           f"\nSize: {os.path.getsize(path)}"
-			           f"\nSHA256: {h.hexdigest()}")
+			           f"\nSHA256: {DpkgBackend._sha256(path)}")
 			out.append(fields)
 		return ("\n\n".join(out) + "\n").encode()
+
+	def _take_local_deb(self, path, pins):
+		"""Put one .deb from disk into the index, pinned: the package in the
+		file is the one asked for, whatever the tree has. Returns its name."""
+		r = capture(["dpkg-deb", "-f", path])
+		found = list(parse_stanzas(r.stdout)) if r.returncode == 0 else []
+		if not found or not {"Package", "Version"} <= set(found[0]):
+			raise RuntimeError(f"cannot read {path}: "
+			                   + (r.stderr.strip() or "not a package"))
+		st = found[0]
+		arch = st.get("Architecture", "all")
+		if arch not in ("all", native_arch("all")):
+			raise RuntimeError(f"{path} is for {arch}, and this backend "
+			                   f"installs for {native_arch()} only")
+		st["_path"] = os.path.abspath(path)
+		st["Size"] = str(os.path.getsize(path))
+		name = st["Package"]
+		pins[name] = self.pkgs[name] = st
+		self.versions[name] = [st]
+		for clauses in parse_depends(st.get("Provides", "")):
+			for v, _, ver in clauses:
+				self.provides.setdefault(v, []).append((name, ver))
+		return name
 
 	def sync(self, verify=True):
 		need_root()
@@ -4513,6 +4537,8 @@ class DpkgBackend:
 		self._warn_multiarch()
 		iprov = self._inst_provides(inst)
 		pins = {}
+		targets = [self._take_local_deb(t, pins) if t in debs else t
+		           for t in targets]
 		for atom in exact:
 			# apt's spelling for one version; the tree holds only that one
 			# for the rest of this run
@@ -4703,6 +4729,8 @@ class DpkgBackend:
 		bases = [b for b, *_ in read_sources()]
 		paths, total = [], len(self._plan)
 		for i, st in enumerate(self._plan, 1):
+			if "_path" in st:
+				paths.append(st["_path"]); continue
 			fname = os.path.basename(st["Filename"])
 			dest = os.path.join(DISTFILES, fname)
 			pv = f"{st['Package']}-{st['Version']}"

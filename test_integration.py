@@ -534,6 +534,29 @@ class DpkgBackendEndToEnd(Narrated):
 			              str(cm.exception))
 		self.assertEqual(self.installed(), {"emtest-mta": "1.0"})
 
+	def test_a_deb_from_disk(self):
+		"""What an apt-less box is most often handed: one file."""
+		alone = self.make_deb("emtest-alone", "1.0")
+		with self.subTest("on a box that has never synced"):
+			self.merge([alone])
+			self.assertEqual(self.installed(), {"emtest-alone": "1.0"})
+			self.assertEqual(self.world(), ["emtest-alone"])
+		self.release(("emtest-lib", "1.0", {}), ("emtest-app", "2.0", {}))
+		os.makedirs(os.path.join(self.dir, "usb"))
+		app = self.make_deb("emtest-app", "1.0", depends="emtest-lib")
+		app = shutil.move(app, os.path.join(self.dir, "usb"))
+		with self.subTest("its dependency from the tree, itself from disk"):
+			self.merge([app])
+			self.assertEqual(self.installed(), {
+			    "emtest-alone": "1.0", "emtest-lib": "1.0",
+			    "emtest-app": "1.0"})
+		with self.subTest("what is not a package is refused"):
+			bad = os.path.join(self.dir, "usb", "bad.deb")
+			with open(bad, "w") as f:
+				f.write("no")
+			with self.assertRaisesRegex(RuntimeError, "cannot read"):
+				self.merge([bad])
+
 	def test_an_exact_version(self):
 		self.release(("emtest-app", "1.0", {}), ("emtest-app", "2.0", {}))
 		self.merge(["emtest-app=1.0"])
