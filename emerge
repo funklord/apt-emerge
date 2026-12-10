@@ -4972,6 +4972,11 @@ class AptBackend:
 			self._apply_marks(was_manual, opts["oneshot"])
 			print(f"{ARROW} {BGREEN('Auto-cleaning packages...')}\n")
 			einfo("GNU info directory index is up-to-date.")
+		else:
+			# What apt got through before it failed was marked like the rest.
+			here = installed_state()
+			self._apply_marks(was_manual, opts["oneshot"], named=[
+			    n for n in self._named_packages() if n.split(":")[0] in here])
 		# Regardless of the outcome: whatever did get installed has settled
 		# conffiles that must be archived as the new ancestor, and anything
 		# dpkg parked has to be announced. A partial install is exactly when
@@ -5777,8 +5782,11 @@ class AptBackend:
         back too, which is exactly what --oneshot means here. Packages that
         were already manual are never touched: neither flag has any business
         removing an entry that was in world before we started."""
-		atoms = [a for a in getattr(self, "_atoms", []) if a not in before]
-		keep = set() if oneshot else set(getattr(self, "_atoms", []))
+		# By name: `sl=5.02-1` compared whole never matched the `sl` apt was
+		# told about, so an exact version was marked auto and cleaned away.
+		typed = {a.split("=")[0] for a in getattr(self, "_atoms", [])}
+		atoms = [a for a in typed if a not in before]
+		keep = set() if oneshot else typed
 		names = self._named_packages() if named is None else list(named)
 		extra = sorted({p for p in names if p not in before and p not in keep})
 		if extra:
