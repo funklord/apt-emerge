@@ -4770,6 +4770,64 @@ class TestReleaseRanks(unittest.TestCase):
 		                 ["2.7"])
 
 
+class TestEclean(unittest.TestCase):
+	def setUp(self):
+		self.mod = load()
+		self.mod.need_root = lambda: None
+		root = _scratch()
+		for name in ("DISTFILES", "BINPKGS", "APT_ARCHIVES"):
+			path = os.path.join(root, name)
+			os.makedirs(path)
+			setattr(self.mod, name, path)
+		self.put("DISTFILES", "a_1.9_all.deb", "a_1.10_all.deb", "a.dsc")
+		self.put("BINPKGS", "b_1_amd64.deb", "b_2_amd64.deb", "b_1_i386.deb")
+		self.put("APT_ARCHIVES", "c_1%3a1_all.deb", "c_1%3a2_all.deb", "lock")
+		self.mod.capture = lambda cmd, env=None: types.SimpleNamespace(
+		    returncode=0, stderr="",
+		    stdout="Package: c\nVersion: 1:2\nArchitecture: all\n")
+		be = self.mod.AptBackend()
+		self.mod.pick_backend = lambda flag, pretend=False: be
+
+	def put(self, where, *names):
+		for n in names:
+			open(os.path.join(getattr(self.mod, where), n), "w").close()
+
+	def left(self, *argv):
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.mod.main(["--eclean", *argv])
+		return {n for d in ("DISTFILES", "BINPKGS", "APT_ARCHIVES")
+		        for n in os.listdir(getattr(self.mod, d))}
+
+	def test_what_can_still_be_wanted_stays(self):
+		self.assertEqual(self.left(), {
+		    "a_1.10_all.deb", "a.dsc", "b_2_amd64.deb", "b_1_i386.deb",
+		    "c_1%3a2_all.deb", "lock"})
+
+	def test_deep_takes_every_download_and_no_build(self):
+		self.assertEqual(self.left("--deep"),
+		                 {"b_2_amd64.deb", "b_1_i386.deb", "lock"})
+
+	def test_pretend_takes_nothing(self):
+		self.assertEqual(len(self.left("-p", "--deep")), 9)
+
+	def test_a_cache_in_use_is_left_alone(self):
+		code = ("import fcntl, sys, time\nf = open(sys.argv[1], 'a')\n"
+		        "fcntl.lockf(f, fcntl.LOCK_EX)\nprint('held', flush=True)\n"
+		        "sys.stdin.read()\n")
+		holder = subprocess.Popen(
+		    [sys.executable, "-c", code,
+		     os.path.join(self.mod.APT_ARCHIVES, "lock")],
+		    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+		try:
+			holder.stdout.readline()
+			self.mod.eerror = lambda m: None
+			with self.assertRaises(SystemExit):
+				self.left("--deep")
+			self.assertEqual(len(os.listdir(self.mod.APT_ARCHIVES)), 3)
+		finally:
+			holder.communicate()
+
+
 class TestForeignPackages(unittest.TestCase):
 	"""apt says `Remv steam:i386` and apt-mark lists steam:i386, and plans
     said `steam`: so the refusal to remove what was selected never saw a
@@ -6186,9 +6244,9 @@ class TestPackaging(unittest.TestCase):
         the package does not install is a feature that exists only for
         people who symlink it by hand."""
 		src = self.read("emerge")
-		m = re.search(r"_self in \(([^)]*)\)", src)
-		self.assertIsNotNone(m)
-		answers_to = set(re.findall(r'"([^"]+)"', m.group(1)))
+		found = "".join(re.findall(r"_self in \(([^)]*)\)", src))
+		self.assertTrue(found)
+		answers_to = set(re.findall(r'"([^"]+)"', found))
 		makefile = self.read("Makefile")
 		shipped = set(re.search(r"^ALIASES = (.*)$", makefile, re.M)
 		              .group(1).split())

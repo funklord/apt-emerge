@@ -338,6 +338,13 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
   run says how to build it again.
 - A path to a `.deb` installs on the dpkg backend too, its dependencies from
   the tree, and without a tree when the file needs none.
+- `--purge` with `-C` or `--depclean`, and `--eclean`, also as `eclean`
+  (2026-12-10). Neither is Portage's own: `-C` there leaves configuration
+  behind, and eclean is gentoolkit's. They are here because the holder means
+  emerge to replace typing apt, and these were what still needed it.
+  `--eclean` names the files it takes and unlinks them under apt's own cache
+  lock, so that what `-p` shows is what goes; a package built here is not a
+  download, and the newest of each stays even with `--deep`.
 - `-b`/`--buildpkg`, `-B`/`--buildpkgonly` (apt only).
 - `--dispatch-conf` / `--etc-update` (config merging).
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).

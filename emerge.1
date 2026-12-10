@@ -104,6 +104,15 @@ Review and merge config files left pending by a merge. See
 .B CONFIG FILE MERGING
 below.
 .TP
+.B --eclean
+Remove downloaded packages that no source offers any more, and superseded ones
+in the caches of
+.B emerge
+itself; with
+.BR --deep ,
+every download. The newest of each package built here is kept. Also reachable as
+.BR eclean .
+.TP
 .B --list-sets
 Print the sets that can be named.
 .TP
@@ -336,6 +345,12 @@ with or without this option. Without
 a merge that would remove something in
 .B @selected
 is refused.
+.TP
+.B --purge
+With
+.BR --unmerge " or " --depclean ,
+delete the configuration files as well, edited or not. A package already
+removed whose configuration is left can be named too.
 .TP
 .BR --tree ", " -t
 With

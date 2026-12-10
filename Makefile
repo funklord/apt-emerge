@@ -53,7 +53,7 @@ INSTALL_DATA    = $(INSTALL) -m 644
 
 # The script answers to these names too -- argv[0] selects the action, so a
 # symlink is the whole implementation (see the __main__ block in `emerge`).
-ALIASES = dispatch-conf etc-update
+ALIASES = dispatch-conf etc-update eclean
 
 .PHONY: all check check-unit check-integration check-isolation check-tty \
         style style-source style-tool style-docs install uninstall deb clean \

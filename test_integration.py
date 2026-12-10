@@ -1121,6 +1121,35 @@ class AptBackendEndToEnd(Narrated):
 			self.emerge("emtest-app=1.0")
 			self.assertEqual(self.installed(), {"emtest-app": "1.0"})
 
+	def test_purge_takes_what_a_removal_leaves(self):
+		for name in ("emtest-a", "emtest-b", "emtest-c"):
+			conf = os.path.join(self.dir, "build", f"{name}_1.0")
+			self.make_deb(name, "1.0")
+			os.makedirs(os.path.join(conf, "etc"), exist_ok=True)
+			with open(os.path.join(conf, "etc", name + ".conf"), "w") as f:
+				f.write("x\n")
+			with open(os.path.join(conf, "DEBIAN", "conffiles"), "w") as f:
+				f.write(f"/etc/{name}.conf\n")
+			r = self.sh("dpkg-deb", "--build", "-Znone", conf, os.path.join(
+			    self.repo, f"{name}_1.0_all.deb"))
+			self.assertEqual(r.returncode, 0, r.stderr)
+		self.publish()
+		self.m = self.load()
+		self.merge(["emtest-a", "emtest-b"])
+		self.merge(["emtest-c"], oneshot=True)
+		etc = os.path.join(self.sysroot, "etc")
+		self.emerge("-C", "emtest-a")
+		self.assertIn("emtest-a.conf", os.listdir(etc))
+		self.assertEqual(self.m.leftover_config(), {"emtest-a": "1.0"})
+		self.emerge("-C", "--purge", "emtest-a", "emtest-b")
+		self.assertEqual(os.listdir(etc), ["emtest-c.conf"])
+		self.emerge("--depclean", "--purge")
+		# dpkg takes the emptied directory too
+		self.assertFalse(os.path.isdir(etc) and os.listdir(etc))
+		self.assertEqual(self.m.leftover_config(), {})
+		with self.assertRaises(SystemExit):
+			self.emerge("--purge", "emtest-a")
+
 	def test_depclean_exclude_keeps_it_and_what_it_needs(self):
 		for name, dep in (("emtest-lib", None), ("emtest-app", "emtest-lib"),
 		                  ("emtest-orphan", None)):

@@ -117,6 +117,7 @@ DISTFILES = "/var/cache/emerge-dpkg/distfiles"
 BINPKGS   = "/var/cache/emerge-dpkg/binpkgs"      # PKGDIR for -b/-B products
 STATUS    = "/var/lib/dpkg/status"
 APT_LISTS = "/var/lib/apt/lists"                  # its age is --sync's
+APT_ARCHIVES = "/var/cache/apt/archives"
 # Where -b/-B unpack and build. Portage's own name for it, and a constant for
 # the same reason as the others: it was written inline inside build(), which
 # made the only path the source builder writes to the only one that could not
@@ -4243,8 +4244,14 @@ def pick_candidate(by_priority, installed):
 class DpkgBackend:
 	name = "dpkg"
 	exclude, onlydeps = (), False      # the merge options, set by main()
+	purge = False
 	left_out = ([], 0)                 # nothing is held back here
 	takes_along = None                 # this backend knows one architecture
+	cache_lock = staticmethod(contextlib.nullcontext)
+
+	@staticmethod
+	def stale_downloads(everything):
+		return []                  # DISTFILES is this backend's only cache
 
 	@staticmethod
 	def identify(atom, inst):
@@ -5029,7 +5036,10 @@ class DpkgBackend:
 		inst = installed_state()
 		self._warn_multiarch()
 		removals = []
+		left = leftover_config() if self.purge else {}
 		for t in targets:
+			if t not in inst and t in left:
+				removals.append((t, left[t])); continue
 			if t not in inst:
 				ewarn(f"{t} is not installed; skipping."); continue
 			if t in MULTIARCH_INSTANCES:
@@ -5098,7 +5108,8 @@ class DpkgBackend:
 		# one -- `emerge -C libfoo foo` failed on the first package.
 		# prerm and postrm can ask questions too, and this is the same
 		# captured-stdout situation as the install path.
-		r = capture(["dpkg", "-r"] + [p for p, _ in removals],
+		r = capture(["dpkg", "-P" if self.purge else "-r"]
+		            + [p for p, _ in removals],
 		            env=dpkg_env())
 		if r.returncode != 0:
 			etool(r.stderr)
@@ -5282,6 +5293,7 @@ def apt_removals(simulation, version_of):
 class AptBackend:
 	name = "apt"
 	exclude, onlydeps = (), False      # the merge options, set by main()
+	purge = False
 	_kept_out = ()                     # `name-` arguments: do not install
 	left_out = ([], 0)                 # kept_back() of the last simulation
 
@@ -5578,8 +5590,11 @@ class AptBackend:
 	def unmerge_candidates(self, targets, opts):
 		inst = installed_state()
 		names = []
+		left, gone = leftover_config() if self.purge else {}, []
 		for t in targets:
 			name = installed_as(t, inst)
+			if name is None and t in left:
+				gone.append((t, left[t])); continue
 			if name is None:
 				ewarn(f"{t} is not installed; skipping.")
 				continue
@@ -5588,7 +5603,7 @@ class AptBackend:
 				sys.exit(1)
 			names.append(name)
 		if not names:
-			return []
+			return gone
 		# Ask apt what removing these actually costs. `apt-get remove` takes
 		# everything that depends on the target with it, and reporting only
 		# the names the user typed invites them to confirm a one-line removal
@@ -5608,7 +5623,7 @@ class AptBackend:
 			eerror(f"Unmerging would also remove {len(extra)} package(s) that "
 			       f"depend on this. Use -p to list them, or -a to confirm.")
 			sys.exit(1)
-		return removals
+		return removals + gone
 
 	@staticmethod
 	def _held():
@@ -5616,6 +5631,40 @@ class AptBackend:
 		return {l.strip() for l in
 		        capture(["apt-mark", "showhold"]).stdout.splitlines()
 		        if l.strip()}
+
+	@staticmethod
+	@contextlib.contextmanager
+	def cache_lock():
+		"""apt's own lock on its cache: a file it is about to install from
+		must not go."""
+		with open(os.path.join(APT_ARCHIVES, "lock"), "a") as f:
+			try:
+				fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+			except OSError:
+				eerror("apt is using its cache; try again when it is done.")
+				sys.exit(1)
+			yield
+
+	def stale_downloads(self, everything):
+		"""[(path, size)] in apt's cache: with `everything` every .deb, else
+		those no source offers any more, which is `apt-get autoclean`. The
+		files are named here and removed by us, so that what is shown is
+		what goes."""
+		try:
+			names = sorted(fn for fn in os.listdir(APT_ARCHIVES)
+			               if fn.endswith(".deb"))
+		except OSError:
+			return []
+		if not everything:
+			offered = set()
+			r = capture(["apt-cache", "dumpavail"], env=parse_env())
+			for st in parse_stanzas(r.stdout):
+				offered.add((st.get("Package"), st.get("Version"),
+				             st.get("Architecture")))
+			names = [fn for fn in names if tuple(
+			    fn[:-4].replace("%3a", ":").split("_")) not in offered]
+		paths = [os.path.join(APT_ARCHIVES, fn) for fn in names]
+		return [(p, os.path.getsize(p)) for p in paths if os.path.isfile(p)]
 
 	identify = staticmethod(installed_as)
 
@@ -5639,10 +5688,11 @@ class AptBackend:
 
 	def unmerge(self, removals):
 		need_root()
-		cmd = (["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0", "autoremove"]
-		       if getattr(self, "_depclean", False)
-		       else ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0",
-		             "remove"] + [p for p, _ in removals])
+		verb = (["autoremove"] + ["--purge"] * self.purge
+		        if getattr(self, "_depclean", False)
+		        else ["purge" if self.purge else "remove"]
+		        + [p for p, _ in removals])
+		cmd = ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0"] + verb
 		total = len(removals)
 		proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
 		                        stderr=subprocess.STDOUT,
@@ -8018,6 +8068,13 @@ whichever comes first. --help, --version and --info answer and exit.
                  snapshot.debian.org, verified against the keys your
                  sources pin); recover-ancestor=no turns that off.
 
+   --eclean [--deep]
+                 Remove downloaded packages that no source offers any more,
+                 and superseded ones in this program's own cache; with
+                 --deep, every download. Packages built with -b or -B are
+                 not downloads: the newest of each is kept. --pretend lists
+                 the files. Also reachable as `eclean`.
+
    --list-sets   Prints the sets that can be named: @selected, @system and
                  @world.
 
@@ -8220,6 +8277,10 @@ Options:
                  merge that would remove something in @selected is refused.
                  Source builds (-b/-B) are listed as [ebuild]; pre-built
                  repository packages alongside them appear as [binary].
+
+   --purge       With --unmerge or --depclean, delete the packages'
+                 configuration files as well, edited or not. Named, it also
+                 takes what is left of a package already removed.
 
    --tree (-t)   With --pretend, --ask or --verbose, show each package
                  indented below the one that needs it, instead of in merge
@@ -8594,6 +8655,73 @@ def configure_packages(names, pretend):
 	if rc:
 		sys.exit(rc)
 
+# -C leaves configuration behind, as Portage's does; this takes it, and what
+# a package's own purge script takes, which can be its data.
+PURGE_WARNING = ("--purge: their configuration files go too, edited or not, "
+                 "and whatever else the package deletes when purged.")
+
+def leftover_config():
+	"""{name: version} of packages that are removed and still own
+    configuration files, which is how dpkg -r leaves one."""
+	with open(STATUS, encoding="utf-8", errors="replace") as f:
+		return {arch_name(st["Package"], st.get("Architecture")):
+		        st.get("Version", "?") for st in parse_stanzas(f.read())
+		        if st.get("Status", "").split()[-1:] == ["config-files"]}
+
+def superseded(directory, everything=False):
+	"""[(path, size)] of what --eclean takes from one of our own cache
+    directories: every package file but the newest of its name and
+    architecture, or with `everything` whatever files it holds."""
+	found, newest = [], {}
+	try:
+		names = sorted(os.listdir(directory))
+	except OSError:
+		return []
+	for fn in names:
+		path = os.path.join(directory, fn)
+		if not os.path.isfile(path) or os.path.islink(path):
+			continue
+		parts = fn[:-4].split("_") if fn.endswith(".deb") else []
+		if everything:
+			found.append(path)
+		elif len(parts) == 3:
+			key, version = (parts[0], parts[2]), parts[1].replace("%3a", ":")
+			if key in newest and vercmp(version, newest[key][0]) <= 0:
+				found.append(path)
+				continue
+			if key in newest:
+				found.append(newest[key][1])
+			newest[key] = (version, path)
+	return [(p, os.path.getsize(p)) for p in found]
+
+def eclean(be, opts):
+	"""gentoolkit's eclean: downloads that nothing will ask for again, and
+    with --deep every download. Packages built here are somebody's work and
+    not a download, so the newest of each stays either way."""
+	doomed = superseded(DISTFILES, opts["deep"]) + superseded(BINPKGS)
+	doomed += be.stale_downloads(opts["deep"])
+	total = sum(size for _, size in doomed)
+	if not doomed:
+		einfo("Nothing to clean.")
+		return
+	if opts["pretend"] or opts["ask"] or opts["verbose"]:
+		print("\nThese files would be removed:\n")
+		for path, size in doomed:
+			print(f"  {path} ({size / 2**20:,.1f} MiB)")
+	print(f"\nTotal: {len(doomed)} files, {total / 2**20:,.1f} MiB")
+	if opts["pretend"]:
+		return
+	if opts["ask"] and not ask_continue("remove"):
+		print("\nQuitting."); sys.exit(1)
+	need_root()
+	with be.cache_lock():
+		for path, _ in doomed:
+			try:
+				os.unlink(path)
+			except FileNotFoundError:
+				pass
+	print(f"{ARROW} Cleaned {total / 2**20:,.1f} MiB")
+
 def unfinished_packages():
 	"""[(name, version, state)] for what dpkg began and did not finish: a
     merge that failed or was killed leaves packages unpacked, or half
@@ -8692,7 +8820,7 @@ def main(argv):
 	                           "buildpkg", "buildpkgonly", "dispatch",
 	                           "no_dep_upgrade", "no_verify", "noreplace",
 	                           "onlydeps", "keep_going", "tree", "changelog",
-	                           "config", "resume")}
+	                           "config", "resume", "purge", "eclean")}
 	pkgs, backend_flag = [], None
 	# Read --backend= before the loop, not during it. `--info` and `-V`
 	# answer and return from inside the loop, so with the flag read in
@@ -8735,6 +8863,8 @@ def main(argv):
 			if val not in ("y", "n"):
 				eerror(f"--color takes y or n, got '{val}'."); sys.exit(1)
 			set_color(val == "y"); continue
+		if arg in ("--purge", "--eclean"):
+			opts[arg[2:]] = True; continue
 		if arg == "--keep-going":
 			opts["keep_going"] = True; continue
 		if arg.startswith("--exclude="):
@@ -8848,6 +8978,7 @@ def main(argv):
 	    ("--dispatch-conf", opts["dispatch"]),
 	    ("--config", opts["config"]),
 	    ("--resume", opts["resume"]),
+	    ("--eclean", opts["eclean"]),
 	    ("--buildpkg", opts["buildpkg"] or opts["buildpkgonly"]),
 	) if on]
 	if len(actions) > 1:
@@ -8879,6 +9010,9 @@ def main(argv):
 	be = pick_backend(backend_flag, pretend=opts["pretend"])
 	be.exclude = opts.get("exclude", [])
 	be.onlydeps = opts["onlydeps"]
+	be.purge = opts["purge"]
+	if be.purge and not (opts["unmerge"] or opts["depclean"]):
+		eerror("--purge goes with --unmerge or --depclean."); sys.exit(1)
 	if be.onlydeps and (opts["buildpkg"] or opts["buildpkgonly"]):
 		eerror("--onlydeps with a source build is `apt-get build-dep`; "
 		       "run that.")
@@ -8888,6 +9022,9 @@ def main(argv):
 		eerror("--no-dep-upgrade does not reach a source build: apt-get "
 		       "build-dep chooses what that installs. See -p for the plan.")
 		sys.exit(1)
+
+	if opts["eclean"]:
+		eclean(be, opts); return
 
 	if opts["resume"]:
 		if pkgs:
@@ -8970,6 +9107,8 @@ def main(argv):
 			print(f"\n{ARROW} No packages selected for removal by depclean")
 			return
 		print_unmerge_list(removals, names if pkgs else None)
+		if be.purge:
+			ewarn(PURGE_WARNING)
 		if opts["pretend"]:
 			return
 		if opts["ask"] and not ask_continue("unmerge"):
@@ -8999,7 +9138,9 @@ def main(argv):
 		if not removals:
 			sys.exit(1)
 		inst = installed_state()
-		print_unmerge_list(removals, [be.identify(p, inst) for p in pkgs])
+		print_unmerge_list(removals, [be.identify(p, inst) or p for p in pkgs])
+		if be.purge:
+			ewarn(PURGE_WARNING)
 		if opts["pretend"]:
 			return
 		if opts["ask"] and not ask_continue("unmerge"):
@@ -9274,6 +9415,8 @@ if __name__ == "__main__":
 		# `ln -s emerge /usr/sbin/dispatch-conf` (or etc-update) just works
 		_self = os.path.basename(sys.argv[0])
 		_args = sys.argv[1:]
+		if _self in ("eclean",):
+			_args = ["--eclean"] + [a for a in _args if a != "distfiles"]
 		if _self in ("dispatch-conf", "etc-update"):
 			_args = ["--dispatch-conf"] + _args
 		main(_args)

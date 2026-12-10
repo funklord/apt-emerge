@@ -166,6 +166,8 @@ Ordinary operations map onto the Portage verbs you already know:
 | `emerge -av <pkg>` | install, after showing the plan and asking |
 | `emerge -uD @world` | full system upgrade (`apt-get dist-upgrade`) |
 | `emerge -C <pkg>` | unmerge |
+| `emerge -C --purge <pkg>` | unmerge, and delete its configuration files |
+| `emerge --eclean` | remove downloads no source offers any more |
 | `emerge --deselect <pkg>` | stop counting it as one you asked for, without unmerging |
 | `emerge --resume` | finish a merge that failed or was interrupted |
 | `emerge --depclean` | remove packages nothing depends on |
