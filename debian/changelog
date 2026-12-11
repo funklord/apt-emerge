@@ -1,3 +1,13 @@
+apt-emerge (1.11) unstable; urgency=medium
+
+  * A name is never read as a pattern: `emerge 'nano*'` was 800 packages,
+    and `emerge nano-` removed nano.
+  * A virtual package is refused with the names of those providing it, and
+    an unknown name answered with what is spelt like it.
+  * The dpkg backend finishes what an interrupted merge left behind.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 11 Dec 2026 03:54:38 +0100
+
 apt-emerge (1.10) unstable; urgency=medium
 
   * A merge outlives a closed terminal, and ^C stops between packages
