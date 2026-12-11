@@ -73,6 +73,11 @@ indentation with spaces for alignment, lowercase filenames — and, importantly,
 rewrite tabs to spaces unconditionally and would silently revert the
 conversion. Read that file before editing; do not work from memory of it.
 
+**The oldest Python is 3.7** (2026-12-11), Debian 10's and Devuan 3's, which
+two of the holder's machines still run and an embedded box may well. It took
+five calls of 3.9 to put right; the `python 3.7` CI job, in a buster
+container from archive.debian.org, keeps it so.
+
 ## Hard design rules (don't regress these)
 
 1. **Single file, stdlib only.** The deploy story for apt-less boxes is one

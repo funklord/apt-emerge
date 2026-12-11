@@ -117,7 +117,7 @@ sudo apt install ./build/deb/apt-emerge_*_all.deb
 
 That gives you `emerge`, the `dispatch-conf` and `etc-update` aliases, and
 `emerge(1)`. Building needs `debhelper` and `dpkg-dev`; the package itself
-depends on nothing but `python3` (3.9 or newer).
+depends on nothing but `python3` (3.7 or newer).
 
 Sibling projects here give an [fmake](../fmake) line beside their `make`
 one. **This one has nothing for fmake to do**, and the absence is the

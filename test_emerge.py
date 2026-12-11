@@ -6771,6 +6771,8 @@ class TestPackaging(unittest.TestCase):
 				self.assertIn(em.AUTHOR, self.read(name))
 
 
+@unittest.skipIf(sys.version_info < (3, 9),
+                 "the gate is claude-guidelines' tool, and needs Python 3.9")
 class TestStyleGate(unittest.TestCase):
 	"""The gate reports what it checked, and it is the file list that goes
     wrong -- not the rules.
@@ -6891,13 +6893,16 @@ class TestPortability(unittest.TestCase):
 	def paths(self):
 		return [os.path.join(HERE, f) for f in self.FILES]
 
-	def test_syntax_parses_as_far_back_as_3_8(self):
+	@unittest.skipIf(sys.version_info < (3, 8),
+	                 "feature_version needs Python 3.8; 3.7 parses it itself")
+	def test_syntax_parses_as_far_back_as_3_7(self):
+		"""Devuan 3 and Debian 10 have 3.7, and two machines here run them."""
 		import ast
 		for path in self.paths():
 			with self.subTest(file=os.path.basename(path)):
 				with open(path) as f:
 					src = f.read()
-				ast.parse(src, feature_version=(3, 8))
+				ast.parse(src, feature_version=(3, 7))
 
 	@unittest.skipIf(not hasattr(tokenize, "FSTRING_START"),
 	                 "f-string tokens need Python 3.12+ to inspect")
@@ -8976,10 +8981,12 @@ class TestStillRunningTheOldVersion(unittest.TestCase):
 		proc = subprocess.Popen([path, "30"])
 		self.addCleanup(proc.wait)
 		self.addCleanup(proc.kill)
-		end = time.monotonic() + 5
+		end = time.monotonic() + 30          # a loaded machine is slow to exec
 		while (os.readlink(f"/proc/{proc.pid}/exe") != path
 		       and time.monotonic() < end):
 			time.sleep(.01)
+		self.assertEqual(os.readlink(f"/proc/{proc.pid}/exe"), path,
+		                 "the copy never started; nothing to replace")
 		if keep:
 			shutil.copy("/bin/sleep", path + ".new")
 			os.rename(path + ".new", path)       # as dpkg does it
@@ -9910,7 +9917,7 @@ class TestSessionWarningTiers(unittest.TestCase):
 		script = "if ! grep -qs ^restart-on-upgrade @OPT@; then\n"
 		for name in ("xdm", "wdm", "tdm-trinity"):
 			with self.subTest(name=name):
-				comm = [name.removesuffix("-trinity")]
+				comm = [re.sub(r"-trinity$", "", name)]
 				self.assertTrue(self.ends(name, script, comm, False,
 				                          "restart-on-upgrade\n"))
 				self.assertFalse(self.ends(name, script, comm, False,

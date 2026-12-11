@@ -212,7 +212,7 @@ def build_id():
 			data = f.read()
 	except (OSError, NameError):
 		return "unknown"
-	h = hashlib.sha1(usedforsecurity=False)
+	h = digest("sha1")
 	h.update(b"blob %d\0" % len(data) + data)
 	return h.hexdigest()[:12]
 
@@ -3462,7 +3462,7 @@ def ends_session(name):
 	if not m and "_dh_action=restart" not in script:
 		return False
 	running = {c for _, c in _find_session_leaders() or []}
-	if name.removesuffix("-trinity") not in running:
+	if re.sub(r"-trinity$", "", name) not in running:
 		return False
 	if m:
 		try:
@@ -8236,11 +8236,21 @@ def conffiles_of(packages):
 	"""{package: [config file, ...]}."""
 	return {pkg: list(files) for pkg, files in conffile_sums(packages).items()}
 
+def digest(name):
+	"""A hash object that a FIPS-restricted OpenSSL still gives, where the
+	Python is new enough to ask for one (3.9)."""
+	try:
+		return hashlib.new(name, usedforsecurity=False)
+	except TypeError:
+		return hashlib.new(name)
+
 def _md5(path):
 	"""The digest dpkg keeps of a config file, or None for no such file."""
 	try:
 		with open(path, "rb") as f:
-			return hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
+			h = digest("md5")
+			h.update(f.read())
+			return h.hexdigest()
 	except OSError:
 		return None
 
@@ -8482,7 +8492,7 @@ def dpkg_log_lines():
 			continue
 		if not name.startswith(stem + "."):
 			continue
-		tail = name[len(stem) + 1:].removesuffix(".gz")
+		tail = re.sub(r"\.gz$", "", name[len(stem) + 1:])
 		if tail.isdigit():
 			rotated.append((int(tail), name))
 	for _, name in sorted(rotated, reverse=True) + [(0, stem)]:

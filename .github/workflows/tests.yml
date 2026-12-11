@@ -56,6 +56,29 @@ jobs:
       - name: Tests must not leak file handles
         run: python3 -W error::ResourceWarning -m unittest test_emerge test_integration
 
+  # The oldest Python emerge runs on: Debian 10 and Devuan 3 have 3.7, and
+  # setup-python has none for these runners. buster is in the archive only.
+  oldest:
+    name: python 3.7
+    runs-on: ubuntu-latest
+    container: debian:buster-slim
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          echo "deb http://archive.debian.org/debian buster main" \
+            > /etc/apt/sources.list
+          apt-get update -qq
+          apt-get install -y --no-install-recommends python3 dpkg-dev \
+            diffutils gpgv gnupg
+
+      - name: Byte-compile the shipped script
+        run: python3 -m py_compile emerge
+
+      - name: Unit tests
+        run: python3 -m unittest test_emerge -v
+
   # The actual target platform. Ubuntu runners are close, but the version
   # quirks this project exists for (+debNuN, binNMU) are Debian's.
   debian:
