@@ -5088,6 +5088,191 @@ class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 		                       "unpack:a.deb", "configure"],
 		                 f"got {verbs}")
 
+	def order(self, plan, inst):
+		names = []
+		for st, _ in em.unpack_order([(st, None) for st in plan],
+		                             {s["Package"]: s for s in inst}):
+			names.append(st["Package"])
+		return names
+
+	def test_what_is_needed_newer_is_unpacked_first_whatever_the_order(self):
+		"""libselinux1 before the libc6 it was built for left a container in
+		which dpkg no longer started. The plan's own order puts libc6 first
+		only where nothing else had asked for it earlier."""
+		inst = [{"Package": "libc6", "Version": "2.36", "Depends": "libgcc"},
+		        {"Package": "libselinux1", "Version": "3.4"},
+		        {"Package": "libgcc", "Version": "12"}]
+		plan = [{"Package": "libselinux1", "Version": "3.8",
+		         "Depends": "libc6 (>= 2.38), libpcre"},
+		        {"Package": "libpcre", "Version": "2",
+		         "Depends": "libc6 (>= 2.38)"},
+		        {"Package": "libgcc", "Version": "14",
+		         "Depends": "libc6 (>= 2.35)"},
+		        {"Package": "libc6", "Version": "2.41",
+		         "Depends": "libgcc"}]
+		for seed in itertools.permutations(plan):
+			got = self.order(seed, inst)
+			self.assertLess(got.index("libc6"), got.index("libpcre"))
+			self.assertLess(got.index("libpcre"), got.index("libselinux1"))
+			self.assertEqual(len(got), 4)
+
+	def test_what_dpkg_insists_on_goes_before_what_is_only_needed(self):
+		"""nfs in bookworm to trixie: dpkg stopped 200 packages in."""
+		inst = [{"Package": "server", "Version": "1"},
+		        {"Package": "common", "Version": "1"},
+		        {"Package": "tools", "Version": "1"}]
+		plan = [{"Package": "server", "Version": "2",
+		         "Depends": "tools (>= 2)"},
+		        {"Package": "tools", "Version": "2",
+		         "Depends": "common (>= 2)"},
+		        {"Package": "common", "Version": "2",
+		         "Conflicts": "server (<< 2)", "Depends": "lib"},
+		        {"Package": "lib", "Version": "1"}]
+		for seed in itertools.permutations(plan):
+			got = self.order(seed, inst)
+			self.assertEqual(sorted(got), ["common", "lib", "server", "tools"])
+			self.assertLess(got.index("server"), got.index("common"), got)
+			self.assertLess(got.index("lib"), got.index("common"), got)
+
+	def test_a_circle_still_places_everything_once(self):
+		plan = [{"Package": "a", "Version": "2", "Depends": "b (>= 2)"},
+		        {"Package": "b", "Version": "2", "Depends": "a (>= 2)"}]
+		self.assertEqual(sorted(self.order(plan, [])), ["a", "b"])
+
+	def test_a_chain_longer_than_pythons_recursion_limit(self):
+		n = sys.getrecursionlimit() + 100
+		plan = [{"Package": f"p{i}", "Version": "1",
+		         "Depends": f"p{i + 1}" if i < n else ""}
+		        for i in range(n + 1)]
+		self.assertEqual(self.order(plan, [])[0], f"p{n}")
+
+	def test_only_what_the_pre_depends_needs_is_configured_early(self):
+		"""Configuring everything unpacked so far fails on whatever still
+		waits for the rest of the plan, and that ended the merge."""
+		self.run_merge([
+		    {"Package": "z", "Version": "1", "Pre-Depends": "lib"},
+		    {"Package": "lib", "Version": "1", "Depends": "base"},
+		    {"Package": "base", "Version": "1"},
+		    {"Package": "other", "Version": "1"}])
+		calls = self.dpkg_calls()
+		early = [c for c in calls if "--configure" in c][0]
+		self.assertEqual(early[early.index("--configure") + 1:],
+		                 ["base", "lib"])
+
+	T64 = ({"Package": "libq1", "Version": "1-1"},
+	       {"Package": "libq1t64", "Version": "2-1", "Breaks": "libq1 (<< 2)",
+	        "Replaces": "libq1", "Provides": "libq1 (= 2-1)"})
+
+	def test_what_a_new_package_breaks_goes_after_it(self):
+		"""It has taken the files over by then; a conflict bars the
+		unpacking itself, so its loser goes first."""
+		old, new = self.T64
+		points = em.removal_points([(new, None)], ["libq1"], {"libq1": old})
+		self.assertEqual(points, ([], {}, {"libq1t64": ["libq1"]}))
+		rival = {"Package": "m2", "Version": "1", "Conflicts": "mta"}
+		points = em.removal_points(
+		    [(rival, None)], ["m1", "lost"],
+		    {"m1": {"Package": "m1", "Version": "1", "Provides": "mta"},
+		     "lost": {"Package": "lost", "Version": "1"}})
+		self.assertEqual(points, (["lost"], {"m2": ["m1"]}, {}))
+
+	def planned(self, inst, tree, *targets, **kw):
+		inst = {st["Package"]: st for st in inst}
+		self.mod.installed_state = lambda: inst
+		self.be.pkgs = {st["Package"]: st for st in tree}
+		self.be.provides = {}
+		for st in tree:
+			for alts in em.parse_depends(st.get("Provides", "")):
+				for v, _, ver in alts:
+					self.be.provides.setdefault(v, []).append(
+					    (st["Package"], ver))
+		self.be._load_index = lambda **k: None
+		self.be._read_world = lambda: {"app", "libq1"}
+		merges = self.be.resolve(list(targets), **kw)
+		return [m[0] for m in merges], [n for n, _ in self.be.removals]
+
+	def test_a_library_under_a_new_name_takes_the_old_ones_place(self):
+		"""Debian 13 renamed some four hundred libraries so, and a machine
+		without apt could not be upgraded to it: "unmerge it first"."""
+		old, new = self.T64
+		app = {"Package": "app", "Version": "1", "Depends": "libq1"}
+		merges, gone = self.planned(
+		    [old, app], [new, {"Package": "app", "Version": "2",
+		                       "Depends": "libq1t64 (>= 2)"}],
+		    "@world", update=True)
+		self.assertEqual((sorted(merges), gone),
+		                 (["app", "libq1t64"], ["libq1"]))
+		# it was selected, and is still there under the other name
+		self.assertEqual(self.be._renamed(), {"libq1": "libq1t64"})
+		self.assertEqual(self.be._manual_set(), {"app"})
+
+	def test_the_new_name_is_taken_and_not_a_rival(self):
+		"""Two packages provide libasound2 in trixie. The first in the index
+		was taken, libasound2 went without a successor, and Java with it."""
+		old, new = self.T64
+		rival = {"Package": "a-rival", "Version": "9", "Provides": "libq1",
+		         "Conflicts": "libq1t64"}
+		data = {"Package": "libq-data", "Version": "1"}
+		newer = {"Package": "libq-data", "Version": "2",
+		         "Breaks": "libq1 (<< 2)"}
+		java = {"Package": "java17", "Version": "1", "Depends": "libq1"}
+		for target in ("@world", "libq-data"):
+			with self.subTest(target=target):
+				merges, gone = self.planned([old, data, java],
+				                            [rival, newer, new], target,
+				                            update=True)
+				self.assertIn("libq1t64", merges)
+				self.assertNotIn("a-rival", merges)
+				self.assertEqual(gone, ["libq1"])
+
+	def test_the_world_file_follows_the_new_name(self):
+		old, new = self.T64
+		for here, want in (((), {"keep", "libq1t64"}),
+		                   (("libq1",), {"keep", "libq1", "gone"})):
+			with self.subTest(here=here):
+				world = [{"keep", "libq1", "gone"}]
+				self.mod.world_lock = contextlib.nullcontext
+				self.be._read_world = lambda: world[-1]
+				self.be._write_world = world.append
+				self.be._plan = [new]
+				self.be.removals = [("libq1", "1-1"), ("gone", "1")]
+				self.be._forget_removed(here + (("gone",) if here else ()))
+				self.assertEqual(world[-1], want)
+
+	def test_a_need_an_upgrade_stops_providing_is_filled(self):
+		"""python3-gi went in without gir1.2-girepository-2.0: the version
+		of gir1.2-glib-2.0 it replaced had provided that, the new one no
+		longer does, and only dpkg noticed."""
+		inst = [{"Package": "app", "Version": "1", "Depends": "glib"},
+		        {"Package": "glib", "Version": "1", "Provides": "repo"}]
+		tree = [{"Package": "app", "Version": "2",
+		         "Depends": "repo, glib (>= 2)"},
+		        {"Package": "glib", "Version": "2"},
+		        {"Package": "repo", "Version": "2", "Depends": "glib (>= 2)"}]
+		for target in ("app", "@world"):
+			with self.subTest(target=target):
+				merges, gone = self.planned(inst, tree, target, update=True)
+				self.assertEqual((sorted(merges), gone),
+				                 (["app", "glib", "repo"], []))
+		with self.assertRaisesRegex(RuntimeError, 'dependency "repo" of app'):
+			self.planned(inst, tree[:2], "app", update=True)
+
+	def test_an_essential_package_is_never_what_goes(self):
+		old, new = self.T64
+		with self.assertRaisesRegex(RuntimeError, "unmerge it first"):
+			self.planned([{**old, "Essential": "yes"}], [new], "libq1t64")
+
+	def test_what_the_archive_still_has_is_not_removed_for_a_need(self):
+		"""Removing libq1 would break `user`, which a source still offers:
+		that is refused. One that no source has any more goes with it."""
+		old, new = self.T64
+		new = {**new, "Provides": ""}
+		user = {"Package": "user", "Version": "1", "Depends": "libq1 (<< 2)"}
+		with self.assertRaisesRegex(RuntimeError, "user-1 is installed and"):
+			self.planned([old, user], [new, user], "libq1t64")
+		self.assertEqual(self.planned([old, user], [new], "libq1t64"),
+		                 (["libq1t64"], ["libq1", "user"]))
+
 	def test_an_interrupted_merge_stops_between_packages(self):
 		"""What is unpacked is configured, what is not yet is left alone."""
 		plain = self.mod.capture

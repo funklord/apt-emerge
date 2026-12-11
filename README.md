@@ -264,7 +264,9 @@ verifies and installs, and this translates the experience.
 The dpkg backend takes over when `apt-get` is absent — embedded systems that
 carry only dpkg. It is self-contained, with its own sources parsing, index
 sync, dependency resolver, `.deb` fetch and SHA256 check, and a real `world`
-file. It is binary-only by design; a box big enough for `build-essential`
+file. It carries a machine from one Debian release to the next, taking away
+the packages the new ones replace as apt does, after showing them. It is
+binary-only by design; a box big enough for `build-essential`
 can afford real apt.
 
 Force either with `--backend=apt|dpkg` or `EMERGE_BACKEND=`.

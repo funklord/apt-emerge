@@ -4400,13 +4400,14 @@ def dep_givers(dep, state, gives):
 	return found + [giver for giver, pver in gives.get(name, ())
 	                if op is None or (pver and meets(pver, op, ver))]
 
-def plan_faults(inst, plan):
-	"""What merging `plan` over `inst` would leave wrong: `[(packages,
-    text)]`, empty when nothing is. Both directions, because dpkg refuses a
-    conflict whichever side declares it, and says nothing at all about an
-    installed package whose `(= version)` dependency the plan replaces."""
+def plan_faults(inst, plan, gone=()):
+	"""What merging `plan` over `inst`, with `gone` removed, would leave
+    wrong: `[(packages, text)]`, empty when nothing is. Both directions,
+    because dpkg refuses a conflict whichever side declares it, and says
+    nothing at all about an installed package whose `(= version)` dependency
+    the plan replaces."""
 	moved = {st["Package"]: st for st in plan}
-	after = {**inst, **moved}
+	after = {**{n: st for n, st in inst.items() if n not in gone}, **moved}
 	before_gives = DpkgBackend._inst_provides(inst)
 	gives = DpkgBackend._inst_provides(after)
 	faults = []
@@ -4420,8 +4421,6 @@ def plan_faults(inst, plan):
 						    f"{name}-{st['Version']} {verb} "
 						    f"{other}-{after[other]['Version']} -- blocked; "
 						    f"unmerge it first"))
-		if name in moved:
-			continue
 		for field in ("Depends", "Pre-Depends"):
 			for alts in parse_depends(st.get(field, "")):
 				if any(dep_givers(a, after, gives) for a in alts) or \
@@ -4430,37 +4429,128 @@ def plan_faults(inst, plan):
 				want = " | ".join(f"{n} ({op} {v})" if op else n
 				                  for n, op, v in alts)
 				faults.append(((name,),
-				    f"{name}-{st['Version']} is installed and needs {want}, "
-				    f"which this merge would take away"))
+				    f"{name}-{st['Version']} "
+				    f"{'needs' if name in moved else 'is installed and needs'} "
+				    f"{want}, which this merge would take away"))
 	return faults
 
+def plan_needs(st, plan, gives, inst=None, inst_gives=None,
+               fields=("Pre-Depends", "Depends")):
+	"""Names in `plan`, {name: stanza}, that answer a dependency of `st`.
+    With `inst`, only where nothing installed already answers it."""
+	found = set()
+	for field in fields:
+		for alts in parse_depends(st.get(field, "")):
+			if inst is None or not any(dep_givers(a, inst, inst_gives)
+			                           for a in alts):
+				found.update(n for a in alts
+				             for n in dep_givers(a, plan, gives))
+	return found - {st["Package"]}
+
+def configured_first(st, plan, gives, inst=None, inst_gives=None):
+	"""The names in `plan` that have to be configured before `st` can be
+    unpacked: what it pre-depends on and all that those need. No more than
+    that, since the rest of a plan half unpacked cannot be."""
+	found, stack = set(), list(plan_needs(st, plan, gives, inst, inst_gives,
+	                                      fields=("Pre-Depends",)))
+	while stack:
+		name = stack.pop()
+		if name not in found and name != st["Package"]:
+			found.add(name)
+			stack += plan_needs(plan[name], plan, gives, inst, inst_gives)
+	return found
+
 def unpack_order(seq, inst):
-	"""`seq`, [(stanza, deb)] in install order, with a package moved back
-    behind those whose *installed* version it conflicts with. Both may end
-    up installed, but dpkg will not unpack the one until the other has been
-    unpacked over. What a moved package pre-depends on moves with it."""
+	"""`seq`, [(stanza, deb)], in an order dpkg can unpack it in. Each comes
+    after what it needs that is not installed yet, or is too old: unpacked
+    before the libc6 it was built for, the new libselinux1 left a system on
+    which dpkg itself no longer started. So the order is worked out from
+    what is installed; a need that is met already orders nothing, as it
+    would close a circle somewhere and turn a real one round.
+
+    Two kinds of order dpkg insists on: what a package pre-depends on, and
+    the packages whose *installed* version it conflicts with, which have to
+    be unpacked over first. Where one of those and a plain Depends want
+    opposite things, the Depends gives way: the new nfs-kernel-server needs
+    the new nfs-common, which will not go in beside the old server."""
 	by_name = {st["Package"]: (st, deb) for st, deb in seq}
-	gives = DpkgBackend._inst_provides(inst)
-	out, seen = [], set()
+	plan = {st["Package"]: st for st, _ in seq}
+	gives = DpkgBackend._inst_provides(plan)
+	inst_gives = DpkgBackend._inst_provides(inst)
+	out, seen, underway = [], set(), set()
 
-	def place(name):
-		if name in seen:
-			return
-		seen.add(name)
-		st = by_name[name][0]
-		for alts in parse_depends(st.get("Pre-Depends", "")):
-			for dn, _, _ in alts:
-				if dn in by_name:
-					place(dn)
+	@functools.lru_cache(maxsize=None)
+	def must(name):
+		"""What dpkg wants ahead of `name`."""
+		st = plan[name]
+		ahead = configured_first(st, plan, gives, inst, inst_gives)
 		for alts in parse_depends(st.get("Conflicts", "")):
-			for other in dep_givers(alts[0], inst, gives):
-				if other in by_name:
-					place(other)
-		out.append(by_name[name])
+			ahead.update(n for n in dep_givers(alts[0], inst, inst_gives)
+			             if n in plan and n != name)
+		return ahead
 
-	for st, _ in seq:
-		place(st["Package"])
+	def insists(name):
+		"""Whether something underway has to come before `name`."""
+		met, stack = set(), [name]
+		while stack:
+			for n in must(stack.pop()) - met:
+				if n in underway:
+					return True
+				met.add(n)
+				stack.append(n)
+		return False
+
+	def wants(name):
+		"""What goes ahead of `name`, in the order it was given."""
+		hard = must(name)
+		soft = plan_needs(plan[name], plan, gives, inst, inst_gives) - hard
+		for n in plan:
+			if n in hard or n in soft and n not in seen and not insists(n):
+				yield n
+	for name in plan:
+		if name in seen:
+			continue
+		stack = []                           # a plan can be deeper than
+		while name or stack:                 # Python's recursion limit
+			if name:
+				seen.add(name)
+				underway.add(name)
+				stack.append((name, wants(name)))
+			name = next((n for n in stack[-1][1] if n not in seen), None)
+			if name is None:
+				done = stack.pop()[0]
+				underway.discard(done)
+				out.append(by_name[done])
 	return out
+
+def removal_points(seq, gone, inst):
+	"""When each package a merge takes away has to go: `(first, before,
+    after)`, names to remove ahead of everything, and {package unpacked:
+    [names]} for right before and right after that one.
+
+    A conflict bars the unpacking, so its loser goes before. What the new
+    package breaks goes after: the new one has by then taken over the files
+    it replaces, and libssl.so.3 is there all the way from libssl3 to
+    libssl3t64. The rest only lose something they need."""
+	first, before, after = [], {}, {}
+
+	def hits(st, field, name, other):
+		one = {name: other}
+		gives = DpkgBackend._inst_provides(one)
+		return any(dep_givers(alts[0], one, gives)
+		           for alts in parse_depends(st.get(field, "")))
+	for name in gone:
+		old = inst[name]
+		for st, _ in seq:
+			new = st["Package"]
+			if hits(st, "Conflicts", name, old) or any(
+			    hits(old, field, new, st) for field in ("Conflicts", "Breaks")):
+				before.setdefault(new, []).append(name); break
+			if hits(st, "Breaks", name, old):
+				after.setdefault(new, []).append(name); break
+		else:
+			first.append(name)
+	return first, before, after
 
 def needed_by(inst, victims):
 	"""{victim: [installed packages that need it]}, for removing all of
@@ -4579,6 +4669,7 @@ class DpkgBackend:
 		self._seeded = False
 		self._pretend = pretend
 		self._world_seed = set()
+		self.agreed = set()   # removals already shown, and let through
 		self._seed_world()
 
 	# -- world file ---------------------------------------------------------
@@ -5023,6 +5114,7 @@ class DpkgBackend:
 		# dpkg upgrades a held package it is handed without a word, so the
 		# hold is kept here, with the answers the apt backend gives.
 		held = self._held(inst)
+		self.removals = []
 		waiting = sorted(
 		    n for n in held.intersection(worklist) if n not in atoms
 		    and n in self.pkgs
@@ -5046,9 +5138,10 @@ class DpkgBackend:
 			self._plan = [st for st in self._plan
 			              if st["Package"] not in worklist]
 			merges = [m for m in merges if m[0] not in worklist]
-		refuse_excluded(self.exclude, merges)
+		refuse_excluded(self.exclude, merges, self.removals)
 		on_hold = sorted(held.intersection(
-		    m[0] for m in merges if m[2] and m[1] != m[2]))
+		    [m[0] for m in merges if m[2] and m[1] != m[2]]
+		    + [n for n, _ in self.removals]))
 		if on_hold:
 			raise RuntimeError(
 			    f"on hold: {', '.join(on_hold)}. `echo {on_hold[0]} install | "
@@ -5065,6 +5158,34 @@ class DpkgBackend:
 		"""{name: stanza} at the versions planned, for --tree."""
 		return {st["Package"]: st for st in self._plan}
 
+	def _renamed(self):
+		"""{removed: the planned package that is it under a new name}: one
+		that replaces it and provides it, as libssl3t64 does libssl3."""
+		def names(st, field):
+			return {a[0] for alts in parse_depends(st.get(field, ""))
+			        for a in alts}
+		return {n: st["Package"] for n, _ in self.removals
+		        for st in reversed(self._plan)
+		        if n in names(st, "Replaces") and n in names(st, "Provides")}
+
+	def _forget_removed(self, here=()):
+		"""Take what the merge took away out of the world file, and put it in
+		under its new name. `here` is what is still or already on the system
+		where the merge stopped half way."""
+		gone = {n for n, _ in self.removals} - set(here)
+		if not gone & self._read_world():
+			return
+		with world_lock():
+			world, renamed = self._read_world(), self._renamed()
+			self._write_world((world - gone) | {
+			    renamed[n] for n in world & gone & set(renamed)})
+
+	def _manual_set(self):
+		"""@selected, for the question whether a removal takes away what was
+		asked for, which a new name for it does not. On a box first run on
+		everything installed is in it, libraries too."""
+		return self._read_world() - set(self._renamed())
+
 	removals = ()
 
 	def resolve_repair(self):
@@ -5072,12 +5193,25 @@ class DpkgBackend:
 		named by dpkg, and `emerge` of that is an ordinary merge."""
 		return []
 
-	def _resolve_inner(self, worklist, atoms, inst, iprov, update, pins):
+	def _now_called(self, name):
+		"""The package that is `name` now, where the tree has no `name`: it
+		replaces it as well as providing it, which a mere rival --
+		liboss4-salsa-asound2 beside libasound2t64 -- does not."""
+		if name in self.pkgs:
+			return None
+		return next((p for p, _ in self.provides.get(name, [])
+		             if any(a[0] == name for alts in parse_depends(
+		                 self.pkgs[p].get("Replaces", "")) for a in alts)),
+		            None)
+
+	def _resolve_inner(self, worklist, atoms, inst, iprov, update, pins,
+	                   moving=()):
 		"""Core resolver. `pins` maps name -> chosen stanza, overriding the
         default 'newest' pick (used by the no-upgrade search to force older
-        target versions)."""
+        target versions). The installed versions of `moving` are known to
+        go, so what they are or provide satisfies nothing."""
 		selected, order = {}, []
-		pending, reinstalls = set(), set()
+		pending, reinstalls = set(moving), set()
 
 		def candidate(name):
 			return pins.get(name) or self.pkgs.get(name)
@@ -5088,13 +5222,15 @@ class DpkgBackend:
 			if name in inst and name not in pending:
 				if op is None or meets(inst[name]["Version"], op, ver):
 					return True
+			staying = [(p, pv) for p, pv in iprov.get(name, [])
+			           if p not in pending and p not in selected]
 			if op is None:
-				if name in iprov:
+				if staying:
 					return True
 				if any(p in selected for p, _ in self.provides.get(name, [])):
 					return True
 			else:
-				cands = iprov.get(name, []) + \
+				cands = staying + \
 				        [(p, pv) for p, pv in self.provides.get(name, [])
 				         if p in selected]
 				for _, pv in cands:
@@ -5123,7 +5259,8 @@ class DpkgBackend:
 			if st is None:
 				provs = self.provides.get(name, [])
 				if provs:
-					return select(provs[0][0], why)
+					return select(self._now_called(name) or provs[0][0],
+					              why)
 				raise RuntimeError(f'there are no packages to satisfy "{name}" '
 				                   f"(required by {why})")
 			if name in selected:
@@ -5156,6 +5293,9 @@ class DpkgBackend:
 				if t in atoms:
 					raise RuntimeError(f'there are no packages to satisfy "{t}"')
 				continue                    # set member no longer in repos
+			if st is None and t in inst and t not in atoms \
+			   and not self._now_called(t):
+				continue                    # nor is what only stands in for it
 			iv = inst.get(t, {}).get("Version")
 			if iv and st is not None:
 				r = vercmp(st["Version"], iv)
@@ -5185,24 +5325,58 @@ class DpkgBackend:
 		"""_resolve_inner(), and then what its plan does to everything it
 		does not name. An installed package the plan would conflict with or
 		leave without a dependency -- libfoo-dev (= 1.0) when libfoo moves
-		to 2.0 -- is upgraded along, as apt does, until nothing is wrong or
-		no newer release is left to try."""
-		along = []
+		to 2.0 -- is upgraded along, as apt does. What has no newer release
+		and stands in the way goes, as with apt: libssl3, when libssl3t64
+		takes its place. So does what needed it, if no source has that any
+		more. Every round adds a package to one or the other, or ends."""
+		along, gone, moving = [], set(), set()
 		while True:
-			merges = self._resolve_inner(worklist + along, atoms, inst, iprov,
-			                             update, pins)
-			faults = plan_faults(inst, self._plan)
+			left = {n: st for n, st in inst.items() if n not in gone}
+			merges = self._resolve_inner(
+			    [n for n in worklist + along if n not in gone], atoms, left,
+			    self._inst_provides(left) if gone else iprov, update, pins,
+			    moving)
+			faults = plan_faults(inst, self._plan, gone)
 			if not faults:
+				self.removals = [(n, inst[n]["Version"]) for n in sorted(gone)]
 				return merges
 			moved = {st["Package"] for st in self._plan}
+			if any(names[0] in moved and len(names) == 1
+			       for names, _ in faults) and not moved <= moving:
+				# A need was met by a package that had not been found to
+				# move yet, and whose new version no longer meets it.
+				moving |= moved
+				continue
 			newer = sorted({
 			    n for names, _ in faults for n in names
 			    if n in inst and n not in moved and n not in along
 			    and n in self.pkgs and not excluded(n, self.exclude)
 			    and vercmp(self.pkgs[n]["Version"], inst[n]["Version"]) > 0})
 			if not newer:
-				raise RuntimeError("\n".join(text for _, text in faults))
+				# its place taken by itself under another name, rather than
+				# by nothing, for the sake of what still needs it
+				newer = sorted({
+				    new for names, _ in faults for n in names
+				    if n in left and n not in moved
+				    for new in [self._now_called(n)] if new
+				    and new not in moved and new not in along + worklist
+				    and not excluded(new, self.exclude)})
 			along += newer
+			if newer:
+				continue
+			in_the_way = {
+			    n for names, _ in faults for n in names
+			    if n in left and n not in moved and n not in atoms
+			    and not is_protected(inst[n])
+			    and (len(names) == 2 or n not in self.pkgs)}
+			if not in_the_way:
+				raise RuntimeError("\n".join(text for _, text in faults))
+			gone |= in_the_way
+			# It leaves the worklist, and may have been all that asked for
+			# the one that is it now.
+			along += sorted({new for n in in_the_way
+			                 for new in [self._now_called(n)]
+			                 if new in moved and new not in along})
 
 	def _resolve_no_upgrade(self, worklist, atoms, inst, iprov, update,
 	                        allow=None):
@@ -5307,6 +5481,7 @@ class DpkgBackend:
 			arrived = set(installed_state()) | {
 			    n for n, *_ in unfinished_packages()}
 			atoms = set(getattr(self, "_atoms", [])) & arrived
+			self._forget_removed(arrived)
 			if atoms and not opts["oneshot"]:
 				with world_lock():
 					self._write_world(self._read_world() | atoms)
@@ -5316,40 +5491,65 @@ class DpkgBackend:
 
 		# deps were appended after their dependents, so reversing the plan
 		# gives install order: dependencies first, targets last
+		staying = {n: st for n, st in installed_state().items()
+		           if n not in {gone for gone, _ in self.removals}}
 		seq = unpack_order(list(reversed(list(zip(self._plan, debs)))),
-		                   installed_state())
-		staged = False
+		                   staying)
+		orphans, before, after = removal_points(
+		    seq, [n for n, _ in self.removals], installed_state())
 
-		def configure_all(what):
+		def take_away(names):
+			"""What the plan showed as [uninstall]. Forced past those that
+            need it, as apt does: the plan has what they need instead."""
+			if not names:
+				return
+			for n in names:
+				print(f"{ARROW} Unmerging {RED(n)}")
+			r = capture(["dpkg", "--force-depends", "-r", *names],
+			            env=dpkg_env())
+			if r.returncode != 0:
+				etool(r.stderr)
+				abort(f"removing {', '.join(names)} failed")
+
+		plan, waiting = {st["Package"]: st for st in self._plan}, set()
+		gives = self._inst_provides(plan)
+
+		def configure_all(what, names=("-a",)):
 			r = capture(["dpkg", "--force-confold", "--force-confdef",
-			             "--configure", "-a"], env=dpkg_env())
+			             "--configure", *names], env=dpkg_env())
 			if r.returncode != 0:
 				etool(r.stderr)
 				abort(what)
 
+		take_away(orphans)
 		for i, (st, deb) in enumerate(seq, 1):
 			pv = f"{st['Package']}-{st['Version']}"
 			# dpkg refuses to unpack a package whose Pre-Depends is merely
 			# unpacked -- it must be *configured* first -- so deferring every
 			# configure to the end fails outright the moment a plan contains
 			# a new package that pre-depends on another new one. Configuring
-			# what is already staged first is apt's "immediate configuration"
-			# pass under a different name, and Pre-Depends is rare enough
-			# that this costs nothing on an ordinary merge.
-			if staged and st.get("Pre-Depends"):
-				configure_all(f"configure phase failed before {pv}")
+			# what it needs first is apt's "immediate configuration" pass
+			# under a different name, and Pre-Depends is rare enough that
+			# this costs nothing on an ordinary merge.
+			first = (sorted(waiting & configured_first(st, plan, gives))
+			         if st.get("Pre-Depends") else ())
+			if first:
+				configure_all(f"configure phase failed before {pv}", first)
+				waiting.difference_update(first)
 			if _shield.asked:
 				configure_all("Interrupted, and the configure phase failed")
 				abort(f"Interrupted; {total - i + 1} of {total} package(s) "
 				      f"not installed.", 130)
 			print(f"{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
+			take_away(before.get(st["Package"]))
 			r = capture(["dpkg", "--force-confold", "--force-confdef",
 			             "--unpack", "--auto-deconfigure", deb],
 			            env=dpkg_env())
 			if r.returncode != 0:
 				etool(r.stderr)
 				abort(f"unpack failed for {pv}")
-			staged = True
+			take_away(after.get(st["Package"]))
+			waiting.add(st["Package"])
 		configure_all("configure phase failed")
 		for i, (st, _deb) in enumerate(seq, 1):
 			pv = f"{st['Package']}-{st['Version']}"
@@ -5357,6 +5557,7 @@ class DpkgBackend:
 			print(f"{ARROW} Completed ({i} of {total}) {BGREEN(pv)}")
 		archive_settled(conf, [st["Package"] for st in self._plan])
 		atoms = getattr(self, "_atoms", [])
+		self._forget_removed()
 		if not opts["oneshot"] and atoms:
 			with world_lock():
 				w = self._read_world() | set(atoms)

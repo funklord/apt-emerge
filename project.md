@@ -2841,10 +2841,39 @@ refuses. `name=version` atoms, which the help had always offered, work on
 this backend and with `--no-dep-upgrade` now; they were "no packages to
 satisfy".
 
-Unpack order follows dependencies, except that a package goes behind one in
-the plan whose *installed* version it conflicts with (`unpack_order()`):
-dpkg refuses it until the other has been unpacked over, and stopped half way
-there.
+### A release upgrade with dpkg alone (2026-12-11)
+
+bookworm to trixie was refused on the dpkg backend, "libssl3t64 breaks
+libssl3 -- unmerge it first", and nobody could have: trixie renamed some four
+hundred libraries so. It goes through now, 146 packages in a container with
+openssh, curl and Python, after which `apt-get check` is silent and apt finds
+nothing to upgrade. Four things were in the way:
+
+- **Removals.** `_resolve_whole()` takes away what the plan conflicts with
+  or breaks and no source has newer, never an Essential package, and what
+  then lacks a dependency if no source has it any more. They are shown and
+  agreed to as on the apt backend. `removal_points()` says when: what is
+  broken goes right after the package that breaks it, which has taken its
+  files over by then, so libssl.so.3 is there throughout; the loser of a
+  conflict goes before, since dpkg will not unpack otherwise. apt removes
+  both kinds first. A package that both replaces and provides the old one is
+  that one renamed: the world entry follows it and no consent is asked.
+- **Unpack order.** It was the resolver's order reversed, which is not an
+  order of dependencies: what was first wanted by one package and then by
+  another came after the second. libselinux1 went ahead of the libc6 it
+  needs, and **dpkg itself no longer started**. `unpack_order()` now works it
+  out from the dependencies that nothing installed satisfies; the satisfied
+  ones order nothing, as they would only close circles. A package still goes
+  behind one whose *installed* version it conflicts with.
+  dpkg insists on that, and where a plain Depends wants the opposite the
+  Depends gives way (nfs-common and nfs-kernel-server).
+- **A need met by a package on its way out.** python3-gi went in without
+  gir1.2-girepository-2.0, which the installed gir1.2-glib-2.0 provided and
+  its upgrade no longer does. `plan_faults()` checks the planned packages'
+  needs too, and the plan is made again without what is known to move.
+- **Configuring before a Pre-Depends** was `--configure -a`, which fails on
+  whatever still waits for the rest of the plan. `configured_first()` names
+  what the pre-dependency needs, and only that is configured.
 
 ### "No outdated packages" was said from old lists (2026-12-10)
 
@@ -3116,7 +3145,7 @@ to be true for it to fail, and go and make that true.
   - `--unpack` everything then `--configure -a` once fails on `Pre-Depends`:
     dpkg requires a pre-dependency to be *configured*, not merely unpacked
     ("libb is unpacked, but has never been configured"). `merge()` now
-    configures what is staged before unpacking anything with a `Pre-Depends`
+    configures what it needs before unpacking anything with a `Pre-Depends`
     field. One `dpkg -i` with the whole plan does **not** fix this — dpkg
     does not reorder either.
   - `dpkg -r` per package in the order the user typed fails as soon as an

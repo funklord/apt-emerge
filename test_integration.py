@@ -551,12 +551,31 @@ class DpkgBackendEndToEnd(Narrated):
 		             ("emtest-other", "1.0", {"Provides": "emtest-agent"}),
 		             ("emtest-lib", "1.0", {}))
 		self.merge(["emtest-mta"])
-		for kw in ({}, {"no_dep_upgrade": True}):
-			with self.subTest(**kw), self.assertRaises(RuntimeError) as cm:
-				self.merge(["emtest-lib", "emtest-other"], **kw)
-			self.assertIn("emtest-mta-1.0 conflicts with emtest-other-1.0",
-			              str(cm.exception))
+		with self.assertRaisesRegex(
+		    RuntimeError, "emtest-mta-1.0 conflicts with emtest-other-1.0"):
+			self.merge(["emtest-lib", "emtest-other"], no_dep_upgrade=True)
 		self.assertEqual(self.installed(), {"emtest-mta": "1.0"})
+		self.merge(["emtest-lib", "emtest-other"])
+		self.assertEqual(self.installed(),
+		                 {"emtest-lib": "1.0", "emtest-other": "1.0"})
+		self.assertEqual(self.world(), ["emtest-lib", "emtest-other"])
+
+	def test_a_renamed_library_takes_over(self):
+		"""Debian 13's t64 libraries: the new name breaks the old one, which
+		something installed and not upgraded still depends on."""
+		self.release(("emtest-q1", "1.0", {}),
+		             ("emtest-user", "1.0", {"depends": "emtest-q1 (>= 1)"}))
+		self.merge(["emtest-user", "emtest-q1"])
+		self.release(("emtest-q1t64", "2.0",
+		              {"Provides": "emtest-q1 (= 2.0)",
+		               "Replaces": "emtest-q1",
+		               "Breaks": "emtest-q1 (<< 2)"}),
+		             ("emtest-app", "1.0", {"depends": "emtest-q1t64"}))
+		self.merge(["emtest-app"])
+		self.assertEqual(self.installed(), {
+		    "emtest-app": "1.0", "emtest-q1t64": "2.0", "emtest-user": "1.0"})
+		self.assertEqual(self.world(),
+		                 ["emtest-app", "emtest-q1t64", "emtest-user"])
 
 	def test_a_deb_from_disk(self):
 		"""What an apt-less box is most often handed: one file."""
