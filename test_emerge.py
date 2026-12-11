@@ -7110,6 +7110,7 @@ class TestArgParsing(unittest.TestCase):
 	def test_verbose_reaches_the_merge_list(self):
 		seen = []
 		self.mod.print_merge_list = lambda merges, verbose: seen.append(verbose)
+		self.mod.check_space = lambda *a: None
 
 		class B:
 			name = "apt"
@@ -8677,6 +8678,65 @@ class TestStillRunningTheOldVersion(unittest.TestCase):
 			self.mod.restart_notice()
 		self.assertIn("p09 and 2 more", out.getvalue())
 		self.assertIn("reboot: init", out.getvalue())
+
+
+class TestRoomForAMerge(unittest.TestCase):
+	"""A disk that filled up half way through an upgrade left dpkg unable to
+	finish it, and nothing had looked."""
+
+	def setUp(self):
+		self.mod = load()
+		self.mod._biggest = lambda pattern: 60 if "initrd" in pattern else 10
+
+	def needed(self, merges, removals=(), have=()):
+		stanzas = {"big": {"Size": "500", "Installed-Size": "100"},
+		           "small": {"Size": "50", "Installed-Size": "10"}}
+		inst = {"big": {"Installed-Size": "70"}, "old": {"Installed-Size": "40"}}
+		return self.mod.space_needed(
+		    merges, removals, stanzas, inst,
+		    lambda st: st.get("Size") in have)
+
+	def test_growth_and_one_package_twice(self):
+		self.assertEqual(self.needed([("big", "2", "1"), ("small", "1", None)]),
+		                 (550, (30 + 10 + 100) * 1024, 0))
+
+	def test_what_is_downloaded_or_removed_is_taken_off(self):
+		self.assertEqual(self.needed([("small", "1", None)], [("old", "1")],
+		                             have=("50",)), (0, 0, 0))
+
+	def test_a_kernel_needs_room_in_boot(self):
+		self.assertEqual(self.needed([("linux-image-6.12.1-amd64", "2", None)])
+		                 [2], 70)
+		self.assertEqual(self.needed([("linux-image-6.12.1-amd64", "2", "1")])
+		                 [2], 60)
+		self.assertEqual(self.needed([("linux-image-amd64", "2", "1")])[2], 0)
+
+	def test_what_shares_a_filesystem_is_added_up(self):
+		d = _scratch()
+		os.makedirs(d)
+		fs = types.SimpleNamespace(f_bfree=10, f_frsize=10)
+		with mock.patch.object(self.mod.os, "statvfs", lambda p: fs):
+			self.assertEqual(self.mod.space_short(
+			    [(d, 60), (os.path.join(d, "not", "there"), 60)]),
+			    [(d, 120, 100)])
+			self.assertEqual(self.mod.space_short([(d, 60), (d, 40)]), [])
+
+	def check(self, **on):
+		self.mod.space_short = lambda needs: [("/usr", 9 << 20, 3 << 20)]
+		self.mod.installed_state = dict
+		be = types.SimpleNamespace(download_dir="/d",
+		                           plan_stanzas=lambda merges: {})
+		opts = dict({"pretend": False, "ask": False, "fetchonly": False}, **on)
+		with contextlib.redirect_stdout(io.StringIO()) as out, \
+		     contextlib.redirect_stderr(out):
+			self.mod.check_space(be, [], [], opts)
+		return out.getvalue()
+
+	def test_it_stops_unless_somebody_is_asked(self):
+		with self.assertRaises(SystemExit):
+			self.check()
+		for on in ("ask", "pretend"):
+			self.assertIn("9 MiB needed, 3 MiB free", self.check(**{on: True}))
 
 
 class TestNews(unittest.TestCase):

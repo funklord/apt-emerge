@@ -3695,6 +3695,84 @@ def removals_need_consent(removals, selected):
 	return [f"This would remove {', '.join(chosen)}, which you selected.",
 	        "Use -a to confirm it, or --deselect what may go."]
 
+def _biggest(pattern):
+	return max((os.path.getsize(p) for p in glob.glob(pattern)
+	            if os.path.isfile(p)), default=0)
+
+def space_needed(merges, removals, stanzas, inst, cached):
+	"""{directory: bytes} a merge wants free: the downloads not in `cached`
+    yet; under /usr the growth by Installed-Size, and once over the largest
+    package, whose old files dpkg keeps until the new ones are all there; and
+    in /boot, from the sizes of what is there, a kernel and its initrd."""
+	def size(st, field, unit):
+		try:
+			return int(st.get(field, "0")) * unit
+		except ValueError:
+			return 0
+	fetch = grow = boot = 0
+	peak = [0]
+	for name, _new, old, *_ in merges:
+		st = stanzas.get(name, {})
+		if not cached(st):
+			fetch += size(st, "Size", 1)
+		unpacked = size(st, "Installed-Size", 1024)
+		peak.append(unpacked)
+		grow += unpacked
+		if old:
+			grow -= size(inst.get(bare(name), {}), "Installed-Size", 1024)
+		if re.match(r"linux-image-\d", name):
+			boot += _biggest("/boot/initrd.img-*")
+			if not old:
+				boot += _biggest("/boot/vmlinuz-*")
+	for name, _ver in removals:
+		grow -= size(inst.get(bare(name), {}), "Installed-Size", 1024)
+	return fetch, max(0, grow + max(peak)), boot
+
+def space_short(needs):
+	"""[(directory, needed, free)] of the filesystems that cannot take what
+    `needs`, [(directory, bytes)], puts on them together."""
+	wanted = {}
+	for path, need in needs:
+		while not os.path.exists(path):
+			path = os.path.dirname(path)
+		dev = os.stat(path).st_dev
+		first, so_far = wanted.get(dev, (path, 0))
+		wanted[dev] = (first, so_far + need)
+	out = []
+	for path, need in wanted.values():
+		fs = os.statvfs(path)
+		# f_bfree: what is kept back for root is there for dpkg
+		if need > fs.f_bfree * fs.f_frsize:
+			out.append((path, need, fs.f_bfree * fs.f_frsize))
+	return out
+
+def check_space(be, merges, removals, opts):
+	"""Stop before a merge that would fill a filesystem: dpkg finds out half
+    way, and leaves the system there. With --ask it is the user's to say, as
+    the sizes are the packages' own and a compressing filesystem needs less.
+    """
+	def cached(st):
+		fn = os.path.basename(st.get("Filename", "-"))
+		own = (f"{st.get('Package')}_"
+		       f"{st.get('Version', '').replace(':', '%3a')}_"
+		       f"{st.get('Architecture')}.deb")
+		return any(os.path.exists(os.path.join(be.download_dir, n))
+		           for n in (fn, own))
+	fetch, grow, boot = space_needed(
+	    merges, removals, be.plan_stanzas(merges), installed_state(), cached)
+	needs = [(be.download_dir, fetch)]
+	if not opts["fetchonly"]:
+		needs += [("/usr", grow), ("/boot", boot)]
+	short = space_short(needs)
+	for path, need, free in short:
+		(ewarn if opts["pretend"] or opts["ask"] else eerror)(
+		    f"Not enough room on the filesystem of {path}: about "
+		    f"{need / 2**20:,.0f} MiB needed, {free / 2**20:,.0f} MiB free.")
+	if short and not (opts["pretend"] or opts["ask"]):
+		eerror("Nothing was changed. `emerge --eclean` removes old downloads; "
+		       "-a lets you go on anyway.")
+		sys.exit(1)
+
 def show_removals(be, removals, opts, about_to_ask=False):
 	"""List what a merge removes and stop where nobody agreed to it. Shown
     without -p, -a or -v too: nothing else a merge does destroys anything.
@@ -4642,6 +4720,7 @@ class DpkgBackend:
 	name = "dpkg"
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	purge = False
+	download_dir = property(lambda self: DISTFILES)
 	left_out = ([], 0)                 # set members on hold, by resolve()
 	takes_along = None                 # this backend knows one architecture
 	cache_lock = staticmethod(contextlib.nullcontext)
@@ -5836,6 +5915,7 @@ class AptBackend:
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	purge = False
 	_kept_out = ()                     # `name-` arguments: do not install
+	download_dir = property(lambda self: APT_ARCHIVES)
 	left_out = ([], 0)                 # kept_back() of the last simulation
 
 	@staticmethod
@@ -9986,11 +10066,12 @@ def _finish_merge(be, merges, pkgs, opts):
 		update_notes(be, opts["deep"])
 	if not opts["fetchonly"]:
 		show_removals(be, removals, opts, about_to_ask=True)
+	archive = merges[:len(merges) - len(pypi)]
+	check_space(be, archive, removals, opts)
 	if opts["pretend"]:
 		return
 	if opts["ask"] and not ask_continue():
 		print("\nQuitting."); sys.exit(1)
-	archive = merges[:len(merges) - len(pypi)]
 	failure = None
 	if archive or removals:
 		try:

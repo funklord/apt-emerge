@@ -2875,6 +2875,15 @@ nothing to upgrade. Four things were in the way:
   whatever still waits for the rest of the plan. `configured_first()` names
   what the pre-dependency needs, and only that is configured.
 
+### Room on the disk is checked before a merge (2026-12-11)
+
+Nothing looked, and dpkg finds a full filesystem half way. `check_space()`
+runs on both backends: what is still to download, growth by Installed-Size
+plus the largest package once over (dpkg keeps the old files until the new
+are all unpacked), and for a kernel the sizes of the ones in /boot, each on
+the filesystem it lands on. It refuses, and under `--ask` only warns: the
+sizes are the packages' own, and ubifs or btrfs with compression needs less.
+
 ### "No outdated packages" was said from old lists (2026-12-10)
 
 The first comparison with apt on real machines found the plans equal and

@@ -236,6 +236,11 @@ carry notes on changes that may need you to act -- an option gone, a default
 turned round -- in `NEWS.Debian`, which apt shows only with `apt-listchanges`
 installed. A merge ends with the entries newer than the version you had.
 
+**It looks whether there is room first.** Downloads, the growth under `/usr`
+and a new kernel in `/boot` are added up per filesystem before anything
+changes. A merge that would not fit stops there rather than half way; with
+`--ask` you are told and decide.
+
 **It says what an upgrade has not reached yet.** A process goes on with the
 files it started with, so a fixed library protects nothing until what uses it
 is restarted. After a merge, and in `emerge --info`:
@@ -265,7 +270,8 @@ The dpkg backend takes over when `apt-get` is absent — embedded systems that
 carry only dpkg. It is self-contained, with its own sources parsing, index
 sync, dependency resolver, `.deb` fetch and SHA256 check, and a real `world`
 file. It carries a machine from one Debian release to the next, taking away
-the packages the new ones replace as apt does, after showing them. It is
+the packages the new ones replace as apt does, after showing them. Unlike
+apt it installs what a package depends on and not what it recommends. It is
 binary-only by design; a box big enough for `build-essential`
 can afford real apt.
 
