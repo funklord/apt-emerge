@@ -1,3 +1,9 @@
+apt-emerge (1.12-002) unstable; urgency=medium
+
+  * Runs on Python 3.7, as Debian 10 and Devuan 3 have.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 11 Dec 2026 16:14:09 +0100
+
 apt-emerge (1.12-001) unstable; urgency=medium
 
   * --no-dep-upgrade takes packages of another architecture, such as
