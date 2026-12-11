@@ -154,7 +154,7 @@ VERSION   = PORTAGE_DIALECT + "-deb"
 # 3.0.66-deb" to that question, which is the same in every release. Two
 # hand-written strings, so `make version-check` and a test hold them in step
 # -- the same arrangement debian/changelog is under, for the same reason.
-APT_EMERGE_VERSION = "1.12"
+APT_EMERGE_VERSION = "1.12-001"
 AUTHOR    = "Nabeel Sowan <nabeel@vibes.se>"
 COPYRIGHT = "Copyright (C) 2026 " + AUTHOR
 LICENCE   = "GPL-3.0-or-later"

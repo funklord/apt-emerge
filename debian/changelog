@@ -1,3 +1,10 @@
+apt-emerge (1.12-001) unstable; urgency=medium
+
+  * --no-dep-upgrade takes packages of another architecture, such as
+    wine32:i386.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 11 Dec 2026 15:08:40 +0100
+
 apt-emerge (1.12) unstable; urgency=medium
 
   * Edits to a config file are no longer lost when a package first leaves
