@@ -2902,6 +2902,41 @@ dpkg cannot configure as things are, and they join the worklist of any merge,
 kills at random points in three containers, going on with the same command or
 `--resume`, each ended at 13.8 with `apt-get check` silent.
 
+### --no-dep-upgrade against two real releases (2026-12-11)
+
+The first walk with bookworm installed and trixie listed as well, 18 ordinary
+packages: ffmpeg gave no answer in two minutes, libsdl2-dev gave up after
+200,000 steps, neovim and nginx-light were refused for want of an answer that
+existed, and on apt git and gcc walled on packages nobody needed to move. Now
+every one of some sixty resolves, ffmpeg in 0.2 s and gnome, 1,075 packages,
+in 6. What it took, in `ndu_solve()`:
+
+- **`possible()` first.** A version that needs something nothing installed
+  and no possible version meets, or that is at odds with something installed,
+  cannot go in whatever is chosen; taken away until nothing more falls, the
+  next release's libc6 is met once and not under every library. A target
+  left without a version is a wall known before any search.
+- **Back to the choice at fault.** Every constraint and clash records who
+  made it, and a dead end returns to the last of those (`blame()`), not to
+  the last choice made. What has had no way out is decided early from then on.
+- **Providers by version** (`givers()`): bookworm's nginx modules need the
+  nginx-abi only bookworm's nginx provides. And Conflicts and Breaks are part
+  of the search, where dpkg used to find them in its plan.
+- **apt adds to the plan twice**, and both undid it: what is recommended, at
+  its newest, which now gives way where it would move something
+  (`_simulate_keeping()`); and, from apt 2.6, upgrades of everything
+  installed from the same source (`Upgrade-By-Source-Package`), turned off.
+
+`TestNduAgainstBruteForce` holds the search to trying every combination on
+600 small graphs; 35,000 were run while it was written. It found three
+faults that 790 tests and the real packages had not.
+
+### An index is read line by line (2026-12-11)
+
+Parsed whole, one release's index took 536 MiB of memory, on the backend for
+boxes that have 256. `index_stanzas()` keeps the twenty fields anything asks
+for: 100 MiB, and 40% less time.
+
 ### What one source builds goes in together (2026-12-11)
 
 `emerge -b jq` built jq and then failed: jq needs the libjq1 of the same

@@ -83,6 +83,7 @@ import functools
 import glob
 import gzip
 import hashlib
+import io
 import zlib
 import os
 import re
@@ -2665,10 +2666,11 @@ def ndu_search(index, inst, iprov, worklist, atoms, update, allow=None,
 	backtrack = BACKTRACK if backtrack is None else backtrack
 	try:
 		return ndu_solve(index, inst, iprov, worklist, atoms, update, allow)
-	except (NduWall, NduIncomplete) as first:
+	except (NduWall, RuntimeError) as first:
 		if backtrack <= 0:
 			raise
-		if not getattr(first, "had_alternatives", True):
+		if not getattr(first, "had_alternatives",
+		               isinstance(first, (NduWall, NduIncomplete))):
 			# Nothing in the closure offered a choice of alternative, so the
 			# thorough pass would explore exactly the same graph. Re-running
 			# it would only double the time before reporting the same wall.
@@ -2679,7 +2681,7 @@ def ndu_search(index, inst, iprov, worklist, atoms, update, allow=None,
 			return ndu_solve(index, inst, iprov, worklist, atoms, update,
 			                 allow, thorough=True,
 			                 budget=STEP_BUDGET * backtrack)
-		except (NduWall, NduIncomplete):
+		except (NduWall, RuntimeError):
 			raise first from None
 
 def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
@@ -2723,9 +2725,144 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 	wall = None          # best blocker seen, reported if the search runs dry
 	saw_alternatives = False   # did any `a | b` offer a real choice?
 	dead_end = None      # name that could not be resolved at all
+	against = set()      # what the candidate being tried ran into
+	trouble = {}         # package -> how often nothing was left for it
 
 	def satisfies(ver, cons):
-		return all(meets(ver, op, v) for op, v in cons if op)
+		return all(ver in v if op == "in" else meets(ver, op, v)
+		           for op, v in cons if op)
+
+	@functools.lru_cache(maxsize=None)
+	def givers(name, op, dv):
+		"""{provider: its versions that provide `name` so}. By version: the
+		nginx that goes with bookworm's modules is an older one, and the
+		newest provides another nginx-abi."""
+		listed = {}
+		for p, pv in index.provides_of(name):
+			listed.setdefault(p, []).append(pv)
+		out = {}
+		for p, pvs in listed.items():
+			every = index.all_versions(p)
+			found = [st["Version"] for st in every
+			         if any(a[0] == name and (op is None or (
+			             a[2] and meets(a[2], op, dv)))
+			             for alts in parse_depends(st.get("Provides", ""))
+			             for a in alts)]
+			if not found and not any("Provides" in st for st in every):
+				# an index that tells of the Provides and not per version
+				found = [st["Version"] for st in every if any(
+				    op is None or (pv and meets(pv, op, dv)) for pv in pvs)]
+			if found:
+				out[p] = frozenset(found)
+		return out
+
+	@functools.lru_cache(maxsize=None)
+	def at_odds(name, op, dv):
+		"""{package: versions} a Conflicts or Breaks on this names."""
+		out = dict(givers(name, op, dv))
+		own = frozenset(st["Version"] for st in index.all_versions(name)
+		                if op is None or meets(st["Version"], op, dv))
+		if own:
+			out[name] = out.get(name, frozenset()) | own
+		return out
+
+	refused, refused_by = {}, {}
+
+	def refuses(st):
+		"""The alternatives of everything `st` conflicts with or breaks."""
+		key = st["Package"], st["Version"]
+		if key not in refused:
+			refused[key] = [alts[0] for field in ("Conflicts", "Breaks")
+			                for alts in parse_depends(st.get(field, ""))]
+		return refused[key]
+
+	def clashes(st, chosen):
+		"""What is chosen that `st` cannot be beside, whoever says so."""
+		name, ver = st["Package"], st["Version"]
+		for alt in refuses(st):
+			for p, versions in at_odds(*alt).items():
+				if p != name and p in chosen \
+				   and chosen[p]["Version"] in versions:
+					return p
+		return next((other for other, over in refused_by.get((name, ver), ())
+		             if other in chosen
+		             and chosen[other]["Version"] == over), None)
+
+	def possible(roots):
+		"""{package: its versions that can go in at all}, for everything
+		`roots` lead to. A version cannot where one of its dependencies is
+		met by nothing installed and by no version that can, nor where it
+		and something installed are in conflict. Found by taking away until
+		nothing more falls. Without this the search met the next release's
+		libc6 anew under every library of ffmpeg's, in every combination."""
+		kept, uses, needs = {}, {}, {}
+		against = {}
+		for st in eff_inst.values():
+			for alt in refuses(st):
+				against.setdefault(alt[0], []).append((st["Package"], alt))
+		todo = [n for n in roots if n not in eff_inst]
+		while todo:
+			name = todo.pop()
+			if name in kept:
+				continue
+			kept[name] = {}
+			for st in index.all_versions(name):
+				ver = st["Version"]
+				offers = [(name, ver)] + [
+				    (a[0], a[2]) for alts in parse_depends(
+				        st.get("Provides", "")) for a in alts]
+				if any(owner != name and (op is None or (
+				        v and meets(v, op, dv)))
+				       for n, v in offers
+				       for owner, (_, op, dv) in against.get(n, ())) or any(
+				        giver != name for alt in refuses(st)
+				        for giver in dep_givers(alt, eff_inst, iprov)):
+					continue
+				for alt in refuses(st):
+					for p, versions in at_odds(*alt).items():
+						if p != name:
+							for v in versions:
+								refused_by.setdefault((p, v), []).append(
+								    (name, ver))
+				kept[name][ver] = clauses = []
+				for field in ("Pre-Depends", "Depends"):
+					for alts in parse_depends(st.get(field, "")):
+						if any(dep_ok(a, {}) for a in alts):
+							continue
+						by = frozenset(
+						    (p, v) for a in alts
+						    for p, versions in at_odds(*a).items()
+						    if p not in eff_inst for v in versions)
+						clauses.append(by)
+						for p, v in by:
+							uses.setdefault((p, v), []).append((name, ver))
+							if p not in kept:
+								todo.append(p)
+		falling = [(n, v) for n, vs in kept.items() for v in vs]
+		while falling:
+			n, v = falling.pop()
+			if v not in kept[n] or all(
+			    any(w in kept.get(p, ()) for p, w in by) for by in kept[n][v]):
+				continue
+			del kept[n][v]
+			falling += uses.get((n, v), ())
+		return kept
+
+	def versions_of(name):
+		"""all_versions(), without those that cannot go in whatever else is
+		chosen."""
+		every = index.all_versions(name)
+		if hopeless:
+			return every
+		can = can_go_in.get(name, ())
+		return [st for st in every if st["Version"] in can]
+
+	def dep_ok(alt, chosen):
+		"""Is an alternative met by what is installed or already chosen?"""
+		if _dep_ok(alt, eff_inst, chosen, iprov, lambda name: ()):
+			return True
+		return any(p in chosen and chosen[p]["Version"] in versions
+		           for p, versions in givers(*alt).items())
 
 	def candidates(name, cons):
 		"""Versions `name` may take, best first.
@@ -2746,19 +2883,16 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 			if satisfies(iv, cons):
 				return [{"Package": name, "Version": iv, "_installed": True}]
 			return []
-		return [s for s in index.all_versions(name)
-		        if satisfies(s["Version"], cons)]
+		return [s for s in versions_of(name) if satisfies(s["Version"], cons)]
 
 	def forces_installed_upgrade(st, chosen):
 		for field in ("Pre-Depends", "Depends"):
 			for alts in parse_depends(st.get(field, "")):
-				if any(_dep_ok(a, eff_inst, chosen, iprov, index.provides_of)
-				       for a in alts):
+				if any(dep_ok(a, chosen) or resolve_alt(*a) for a in alts):
 					continue
-				dn, op, dv = alts[0]
-				if op and dn in eff_inst \
-				   and not meets(eff_inst[dn]["Version"], op, dv):
-					return (dn, op, dv)
+				for dn, op, dv in alts:
+					if op and dn in eff_inst:
+						return (dn, op, dv)
 		return None
 
 	def note_wall(name, iv, why, cons):
@@ -2793,19 +2927,33 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 		                 f"(or answer the prompt under -a)")
 		return NduWall(movers, "\n".join(msg_lines))
 
-	def resolve_alt(dn):
-		"""An alternative's real package name, substituting a provider when
-        nothing ships under that name. None when it cannot be satisfied.
+	def resolve_alt(dn, op, dv):
+		"""What an alternative can be met by: `(package, op, version)`s, the
+        package itself where a version of it fits, or else its providers at
+        the versions that provide it. Empty when it cannot be satisfied.
 
         Asking index.has() here would never fire: has() is true for a virtual
         name *because* something provides it, so the name would go on the
         stack as if it were real and then fail to resolve -- reported as an
         installed package that must move, which --with can never release
         because it is not installed at all."""
-		if index.all_versions(dn):
-			return dn
-		prov = index.provides_of(dn)
-		return prov[0][0] if prov else None
+		real = [] if dn in eff_inst else versions_of(dn)
+		able = [(p, "in", versions) for p, versions
+		        in givers(dn, op, dv).items() if p != dn and p not in eff_inst
+		        and (hopeless or not versions.isdisjoint(can_go_in.get(p, ())))]
+		if any(op is None or meets(st["Version"], op, dv) for st in real):
+			return [(dn, op, dv)] + able
+		return able or ([(dn, op, dv)] if real else [])
+
+	def blame(frame):
+		"""The packages whose choice left this decision without a candidate:
+		who asked for it, and who stood against a version of it. Going back
+		to any other would find the same end again, and ffmpeg's closure
+		has two hundred others."""
+		if frame["kind"] == "clause":    # its name is whose `a | b` it is
+			return frame["bad"] | {frame["name"]}
+		return (frame["bad"] | frame["cons"].get(("by", frame["name"]),
+		                                         frozenset())) - {frame["name"]}
 
 	def apply_target(real, op, dv, why, chosen, cons, pending):
 		"""Record one dependency choice into `cons`/`pending`, which the
@@ -2815,6 +2963,9 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
         Mutates rather than copying: a closure has thousands of dependency
         clauses, and copying both structures for each of them is the whole
         cost of the pass."""
+		by = cons.get(("by", real), frozenset())
+		if why not in by:
+			cons[("by", real)] = by | {why}
 		if op:
 			prev = cons.get(real, ())
 			if (op, dv) not in prev:
@@ -2822,6 +2973,7 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 				forced.setdefault(real, why)
 				if real in chosen and not satisfies(chosen[real]["Version"],
 				                                    cons[real]):
+					against.add(real)
 					if real in eff_inst:
 						note_wall(real, eff_inst[real]["Version"], why,
 						          cons[real])
@@ -2833,13 +2985,12 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 	def extend(name, st, chosen, cons, pending):
 		"""Queue `st`'s dependencies. Returns the new (cons, pending), or
         None if the branch is already dead."""
-		nonlocal saw_alternatives
+		nonlocal saw_alternatives, dead_end
 		cons = dict(cons)
 		pending = list(pending)
 		for field in ("Pre-Depends", "Depends"):
 			for alts in parse_depends(st.get(field, "")):
-				if any(_dep_ok(a, eff_inst, chosen, iprov, index.provides_of)
-				       for a in alts):
+				if any(dep_ok(a, chosen) for a in alts):
 					continue
 				# Resolve every alternative, not just the first. It costs a
 				# little in the cheap pass, but it is what makes the
@@ -2847,13 +2998,14 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 				# the same package is not a choice, and treating it as one
 				# triggers an exhaustive retry that cannot find anything.
 				targets = []
-				for (dn, op, dv) in alts:
-					real = resolve_alt(dn)
-					if real is not None and (real, op, dv) not in targets:
-						targets.append((real, op, dv))
+				for alt in alts:
+					targets += [found for found in resolve_alt(*alt)
+					            if found not in targets]
 				if not targets:
-					raise RuntimeError(f'cannot satisfy "{alts[0][0]}" '
-					                   f'(required by {name})')
+					# this version of it, that is: an older one may ask for
+					# something else
+					dead_end = f"{alts[0][0]}\" (required by {name})"
+					return None
 				if len(targets) > 1:
 					saw_alternatives = True
 				if thorough and len(targets) > 1:
@@ -2892,6 +3044,8 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 			steps += 1
 			if steps > limit:
 				raise _NduBudget()
+			frame["bad"] |= against
+			against.clear()
 			if frame["kind"] == "clause":
 				cons = dict(frame["cons"])
 				pending = list(frame["pending"])
@@ -2911,15 +3065,26 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 						          tuple(frame["cons"].get(cn, ()))
 						          + ((cop, cv),))
 					continue
+				rival = clashes(st, chosen)
+				if rival is not None:
+					against.add(rival)
+					continue
 			chosen[name] = st
 			ext = extend(name, st, chosen, frame["cons"], frame["pending"])
 			if ext is None:
 				continue
 			return chosen, ext[0], ext[1]
+		frame["bad"] |= against
+		against.clear()
 		return None
 
+	can_go_in = possible(worklist)
+	# Where a target has no version that can go in there is no plan, and the
+	# search runs over everything only to name what is in the way of it.
+	hopeless = [n for n in worklist if n not in eff_inst
+	            and index.all_versions(n) and not can_go_in.get(n)]
 	chosen, constraints = {}, {}
-	pending = list(dict.fromkeys(worklist))
+	pending = list(dict.fromkeys(hopeless or worklist))
 	trail = []
 	try:
 		while True:
@@ -2947,16 +3112,27 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 					break
 			if not pending:
 				break
+			if trouble:
+				# What has had no way out before is decided early, while there
+				# is little yet that it could be at odds with.
+				first = max(range(len(pending)),
+				            key=lambda i: trouble.get(pending[i], 0))
+				if first and trouble.get(pending[first]):
+					pending = ([pending[first]] + pending[:first]
+					           + pending[first + 1:])
+					if pending[0] in chosen:
+						pending = pending[1:]
+						continue
 			head = pending[0]
 			if isinstance(head, tuple):
 				_, targets, why = head
-				frame = {"kind": "clause", "name": why, "i": 0,
+				frame = {"kind": "clause", "name": why, "i": 0, "bad": set(),
 				         "cands": list(targets), "chosen": chosen,
 				         "cons": constraints, "pending": pending[1:]}
 			else:
 				name = head
 				cons = constraints.get(name, ())
-				frame = {"kind": "version", "name": name, "i": 0,
+				frame = {"kind": "version", "name": name, "i": 0, "bad": set(),
 				         "cands": candidates(name, cons), "chosen": chosen,
 				         "cons": constraints, "pending": pending[1:]}
 				if not frame["cands"]:
@@ -2966,26 +3142,39 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 					          forced.get(name), cons)
 			nxt = advance(frame)
 			while nxt is None:
-				if not trail:
-					raise _NduNoSolution()
-				frame = trail.pop()
+				culprits = blame(frame)
+				if frame["kind"] == "version":
+					trouble[frame["name"]] = trouble.get(frame["name"], 0) + 1
+				while True:
+					if not trail:
+						raise _NduNoSolution()
+					frame = trail.pop()
+					if frame["kind"] == "clause" or frame["name"] in culprits:
+						break
+				frame["bad"] |= culprits
 				nxt = advance(frame)
 			trail.append(frame)
 			chosen, constraints, pending = nxt
 	except _NduNoSolution:
 		if wall is None:
 			raise _tag(RuntimeError(
-			    f'cannot satisfy "{dead_end}"' if dead_end else
+			    f'cannot satisfy "{dead_end}' + '"' * ('"' not in dead_end)
+			    if dead_end else
 			    "--no-dep-upgrade: no resolution found"),
-			           saw_alternatives) from None
-		raise _tag(make_wall(*wall), saw_alternatives) from None
+			           saw_alternatives and not hopeless) from None
+		raise _tag(make_wall(*wall), saw_alternatives and not hopeless) from None
 	except _NduBudget:
 		raise _tag(NduIncomplete(
 		    f"--no-dep-upgrade: search did not converge within "
 		    f"{limit:,} steps. This is a limit of the solver, not proof "
 		    f"that no resolution exists -- raise it with --backtrack=N, "
 		    f"narrow the targets, or run without --no-dep-upgrade."
-		), saw_alternatives) from None
+		), saw_alternatives and not hopeless) from None
+
+	if hopeless:
+		raise _tag(RuntimeError(
+		    f"--no-dep-upgrade: {', '.join(hopeless)} cannot go in beside "
+		    f"what is installed"), False)
 
 	plan, merges = [], []
 	ordered = list(dict.fromkeys(
@@ -3014,6 +3203,7 @@ class _DpkgIndex:
 	"""ndu_solve index backed by the dpkg backend's in-memory tree."""
 	def __init__(self, backend):
 		self.b = backend
+		self._provides = None
 	def all_versions(self, name):
 		"""Those of the candidate's release or a better one: an older
 		version that fits is wanted, a backport nobody asked for is not."""
@@ -3024,7 +3214,17 @@ class _DpkgIndex:
 	def has(self, name):
 		return name in self.b.pkgs or name in self.b.versions
 	def provides_of(self, name):
-		return self.b.provides.get(name, [])
+		"""Of every version: b.provides has the candidates' only."""
+		if self._provides is None:
+			self._provides = {}
+			for p in self.b.versions:
+				for st in self.all_versions(p):
+					for alts in parse_depends(st.get("Provides", "")):
+						for v, _, ver in alts:
+							given = self._provides.setdefault(v, [])
+							if (p, ver) not in given:
+								given.append((p, ver))
+		return self._provides.get(name) or self.b.provides.get(name, [])
 
 
 def upstream_version(ver):
@@ -3527,6 +3727,35 @@ def parse_stanzas(text):
 			stanza[key] = val.strip()
 	if stanza:
 		yield stanza
+
+# What is ever asked of a package in an index. A Debian release has 69,000.
+INDEX_FIELDS = frozenset((
+    "Package", "Version", "Architecture", "Source", "Essential", "Priority",
+    "Depends", "Pre-Depends", "Provides", "Conflicts", "Breaks", "Replaces",
+    "Filename", "Size", "SHA256", "Installed-Size", "Description",
+    "X-Emerge-Priority", "X-Emerge-Suites"))
+
+def index_stanzas(lines):
+	"""The stanzas of a Packages index, from its lines one at a time and with
+    INDEX_FIELDS only. Read whole, one release took 536 MiB of memory, and
+    100 this way: the dpkg backend is for boxes that have 256."""
+	stanza = {}
+	for line in lines:
+		first = line[0]
+		if first in " \t\r\n":
+			if stanza and line.isspace():
+				yield stanza
+				stanza = {}
+			continue                     # or a field's further lines
+		key, _, val = line.partition(":")
+		if key in INDEX_FIELDS:
+			stanza[sys.intern(key)] = val.strip()
+	if stanza:
+		yield stanza
+
+def read_index(path):
+	with open(path, encoding="utf-8", errors="replace") as f:
+		yield from index_stanzas(f)
 
 DEP_RE = re.compile(r"^\s*([a-z0-9][a-z0-9+.-]*)\s*(?::\s*\S+)?"
                     r"(?:\s*\(\s*(<<|<=|=|>=|>>|<|>)\s*([^)]+?)\s*\))?"
@@ -4144,13 +4373,17 @@ def write_atomic(path, data, prepare=None, suffix=".tmp"):
     leave litter in `/etc` or `/var/lib`. Three copies of this existed and
     one was already missing that last part.
 
+    `data` may be a tuple of parts, so that a header goes in front of an index
+    without a second copy of it in memory.
+
     `prepare` runs against the temporary file just before the rename, for
     callers that must carry mode, owner or xattrs across: `os.replace` swaps
     in a new inode, so whatever is not copied over is gone."""
 	tmp = path + suffix
 	try:
 		with open(tmp, "wb") as f:
-			f.write(data)
+			for part in data if isinstance(data, tuple) else (data,):
+				f.write(part)
 			f.flush()
 			os.fsync(f.fileno())
 		if prepare is not None:
@@ -4250,7 +4483,7 @@ def decompress_bounded(raw, ext, limit=MAX_INDEX_BYTES):
 		if not chunk and not data:
 			# No progress and not at the end: truncated or corrupt.
 			raise RuntimeError("index is truncated or corrupt")
-	return bytes(out)
+	return out                           # not bytes(): that is a second copy
 
 # ---------------------------------------------------------------------------
 # Repository signature verification (dpkg backend)
@@ -5030,7 +5263,7 @@ class DpkgBackend:
 						print(GREEN("done") +
 						      f" ({len(data) / 2**20:,.1f} MiB){mark}")
 				write_atomic(self._tree_file(base, suite, comp),
-				             release_header(release, suite) + data)
+				             (release_header(release, suite), data))
 				ok += 1
 				if flat:
 					break
@@ -5066,22 +5299,21 @@ class DpkgBackend:
 			best = {}                  # name -> {priority: newest stanza}
 			for fn in os.listdir(TREE_DIR):
 				priority, suites = 500, ()
-				with open(os.path.join(TREE_DIR, fn), errors="replace") as f:
-					for st in parse_stanzas(f.read()):
-						if "X-Emerge-Priority" in st:
-							priority = int(st["X-Emerge-Priority"])
-							suites = st.get("X-Emerge-Suites", "").split()
-							continue
-						name = st.get("Package")
-						if not name or "Version" not in st:
-							continue
-						st["_priority"], st["_suites"] = priority, suites
-						if allvers is not None:
-							allvers.setdefault(name, []).append(st)
-						mine = best.setdefault(name, {})
-						if priority not in mine or vercmp(
-						        st["Version"], mine[priority]["Version"]) > 0:
-							mine[priority] = st
+				for st in read_index(os.path.join(TREE_DIR, fn)):
+					if "X-Emerge-Priority" in st:
+						priority = int(st["X-Emerge-Priority"])
+						suites = st.get("X-Emerge-Suites", "").split()
+						continue
+					name = st.get("Package")
+					if not name or "Version" not in st:
+						continue
+					st["_priority"], st["_suites"] = priority, suites
+					if allvers is not None:
+						allvers.setdefault(name, []).append(st)
+					mine = best.setdefault(name, {})
+					if priority not in mine or vercmp(
+					        st["Version"], mine[priority]["Version"]) > 0:
+						mine[priority] = st
 			if not self.pkgs:
 				inst = installed_state()
 				for name, by in best.items():
@@ -5642,9 +5874,9 @@ class DpkgBackend:
 		bases = [b for b, *_ in read_sources()] if left else []
 		for tree in (os.listdir(TREE_DIR) if left and os.path.isdir(TREE_DIR)
 		             else ()):
-			with open(os.path.join(TREE_DIR, tree), errors="replace") as f:
-				found = [st for st in parse_stanzas(f.read())
-				         if left.get(st.get("Package")) == st.get("Version")]
+			found = [st for st in read_index(os.path.join(TREE_DIR, tree))
+			         if "Package" in st
+			         and left.get(st["Package"]) == st.get("Version")]
 			for st in found:
 				if st["Package"] not in left:
 					continue
@@ -5935,6 +6167,8 @@ class DpkgBackend:
 # apt backend
 # ---------------------------------------------------------------------------
 
+NO_UPGRADE_BY_SOURCE = "-oAPT::Get::Upgrade-By-Source-Package=false"
+
 class _AptIndex:
 	"""ndu_solve index backed by apt-cache, fetching each package's versions
     (with full Depends/Provides) lazily and caching them."""
@@ -5942,6 +6176,7 @@ class _AptIndex:
 		self._cache = {}          # name -> [stanza,...] newest-first
 		self._provides = {}       # virtual -> [(provider, ver|None)]
 		self._known = {}          # name -> bool
+		self._every = None        # _read_provides(), or False without it
 		self._ranked = None       # see _candidate_caps()
 
 	def _candidate_caps(self):
@@ -5956,16 +6191,53 @@ class _AptIndex:
 			                               r.stdout, re.M))
 		return self._ranked
 
+	def preload(self, names, met=()):
+		"""Fetch `names` and then, round by round, what they depend on: a
+		fork for each of ffmpeg's 200 packages took two minutes. `met` are
+		names that need no looking up, being installed."""
+		todo, seen = {n for n in names if n not in self._cache}, set(met)
+		while todo:
+			seen |= todo
+			batch, found = sorted(todo), {n: [] for n in todo}
+			for i in range(0, len(batch), 200):
+				r = capture(["apt-cache", "show"] + batch[i:i + 200])
+				for st in parse_stanzas(r.stdout):
+					if st.get("Package") in found and "Version" in st:
+						found[st["Package"]].append(st)
+			many = [n for n, sts in found.items() if len(sts) > 1]
+			caps = (AptBackend._policy_batch(many)
+			        if many and self._candidate_caps() else {})
+			todo = set()
+			for name, stanzas in found.items():
+				todo.update(p for p, _ in self.provides_of(name))
+				if not stanzas:
+					self._cache[name] = []
+				else:
+					cap = caps.get(name, ("", ""))[1]
+					self._keep(name, stanzas, "" if cap == "(none)" else cap)
+				for st in stanzas:
+					for field in ("Pre-Depends", "Depends"):
+						todo.update(a[0] for alts in parse_depends(
+						    st.get(field, "")) for a in alts)
+			todo -= seen
+			todo -= set(self._cache)
+
 	def _load(self, name, every=False):
 		if name in self._cache:
 			return self._cache[name]
 		r = capture(["apt-cache", "show", name])
 		stanzas = [st for st in parse_stanzas(r.stdout)
 		           if st.get("Package") == name and "Version" in st]
+		cap = None
 		if len(stanzas) > 1 and not every and self._candidate_caps():
 			cap = AptBackend._candidate(name)
+		return self._keep(name, stanzas, cap)
+
+	def _keep(self, name, stanzas, cap):
+		"""Remember the versions of one package, none above `cap`."""
+		if cap:
 			stanzas = [st for st in stanzas
-			           if not cap or vercmp(st["Version"], cap) <= 0]
+			           if vercmp(st["Version"], cap) <= 0]
 		seen, ordered = set(), []
 		for st in sorted(stanzas,
 		                 key=lambda s: functools.cmp_to_key(vercmp)
@@ -6000,7 +6272,41 @@ class _AptIndex:
 		self._known[name] = ok
 		return ok
 
+	def _read_provides(self):
+		"""{virtual: [(provider, version|None)]} of every version, in one
+		reading of apt's own index files: asked name by name it was a fork
+		each, for every name a dependency mentions. None where apt does not
+		say which files those are."""
+		r = capture(["apt-get", "indextargets", "--format", "$(FILENAME)",
+		             "Created-By: Packages"])
+		files = r.stdout.split() if r.returncode == 0 else []
+		if not files:
+			return None
+		native, out = native_arch("all"), {}
+		for path in files:
+			proc = subprocess.Popen(["/usr/lib/apt/apt-helper", "cat-file", path],
+			                        stdout=subprocess.PIPE, text=True,
+			                        encoding="utf-8", errors="replace")
+			for st in index_stanzas(proc.stdout):
+				if "Provides" in st and st.get("Architecture") in (native,
+				                                                   "all"):
+					for alts in parse_depends(st["Provides"]):
+						for v, _, ver in alts:
+							given = out.setdefault(v, {})
+							given[st["Package"], ver] = None
+			proc.stdout.close()
+			if proc.wait() != 0:
+				return None
+		return {v: list(given) for v, given in out.items()}
+
 	def provides_of(self, name):
+		if self._every is None:
+			try:
+				self._every = self._read_provides() or False
+			except OSError:
+				self._every = False      # no apt-helper: asked one by one
+		if self._every is not False:
+			return self._every.get(name, [])
 		if name not in self._provides:
 			# discover providers of a virtual not yet seen, via showpkg's
 			# "Reverse Provides" section, then load each so we learn versions
@@ -6123,13 +6429,16 @@ class AptBackend:
 				index.only(*atom.split("=", 1))
 		atoms = [atom_name(a) for a in atoms]
 		worklist = atoms + members
+		index.preload(worklist, inst)
 		plan, merges = ndu_search(index, inst, iprov, worklist, atoms,
 		                          update, allow)
 		# Turn the chosen stanzas into explicit apt version pins
 		pins = []
 		for st in plan:
 			pins.append(f"{st['Package']}={st['Version']}")
-		self._action = ["install"] + pins if pins else ["install"] + atoms
+		# apt 2.6 and later also upgrade what is installed of the same source:
+		# libcc1-0 from the next release brought libgcc-s1 and libc6 along.
+		self._action = ["install", NO_UPGRADE_BY_SOURCE] + (pins or atoms)
 		self._merges = merges
 		return merges
 
@@ -6182,6 +6491,29 @@ class AptBackend:
 		"""Every name apt knows, what is only provided included."""
 		return capture(["apt-cache", "-o", "APT::Cache::AllNames=true",
 		                "pkgnames"] + [prefix] * bool(prefix)).stdout.split()
+
+	def _simulate_keeping(self, allow):
+		"""The simulation of a --no-dep-upgrade plan. apt adds what the
+		packages recommend at its newest, which the solver was not asked
+		about: less for git, from the next release, and a wall where there
+		was an answer. What is recommended gives way."""
+		try:
+			stdout, raw = self._simulate()
+			_wall_from_merges([(n, new, old) for n, new, old in raw], allow)
+			return stdout, raw
+		except (RuntimeError, NduWall) as e:
+			first = e
+		plain = self._action
+		self._action = [plain[0], "--no-install-recommends"] + plain[1:]
+		try:
+			stdout, raw = self._simulate()
+			_wall_from_merges([(n, new, old) for n, new, old in raw], allow)
+		except (RuntimeError, NduWall):
+			self._action = plain
+			raise first from None
+		einfo("Leaving out what these packages recommend: with it, installed "
+		      "ones would move.")
+		return stdout, raw
 
 	def _simulate(self):
 		"""apt's own plan for self._action: `(stdout, [(name, new, old)])`,
@@ -6255,7 +6587,10 @@ class AptBackend:
 			# An older version or release typed out is a downgrade asked for, which apt
 			# otherwise refuses under -y; the plan marks it D.
 			self._action.insert(1, "--allow-downgrades")
-		stdout, raw = self._simulate()
+		if no_dep_upgrade:
+			stdout, raw = self._simulate_keeping(allow)
+		else:
+			stdout, raw = self._simulate()
 		if self.onlydeps:
 			# What apt would bring in for the targets, less the targets:
 			# asked for by name, so it is simulated again, and recorded by
@@ -8202,7 +8537,7 @@ def _apt_downloaded_deb(name, version, into):
 
 def _index_stanza(text, name, version, arch):
 	"""The one stanza in a Packages index naming this exact build."""
-	for stanza in parse_stanzas(text):
+	for stanza in index_stanzas(text):
 		if stanza.get("Package") == name \
 		   and stanza.get("Version") == version \
 		   and stanza.get("Architecture") in (arch, "all"):
@@ -8311,8 +8646,9 @@ def _snapshot_deb(verifier, name, version, arch, when, into,
 					index = decompress_bounded(raw, ext)
 				except (RuntimeError, ValueError, OSError):
 					break
-				stanza = _index_stanza(index.decode("utf-8", "replace"),
-				                       name, version, arch)
+				stanza = _index_stanza(
+				    io.TextIOWrapper(io.BytesIO(index), "utf-8", "replace"),
+				    name, version, arch)
 				if stanza is None:
 					break                  # right index, wrong version
 				try:

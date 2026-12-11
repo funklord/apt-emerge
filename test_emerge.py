@@ -2751,9 +2751,9 @@ class TestAncestorRecovery(unittest.TestCase):
 		index = ("Package: libfoo\nVersion: 1.0\nArchitecture: i386\n"
 		         "Filename: pool/f.deb\nSize: 3\nSHA256: x\n\n")
 		self.assertIsNone(
-		    self.mod._index_stanza(index, "libfoo", "1.0", "amd64"))
+		    self.mod._index_stanza(index.splitlines(True), "libfoo", "1.0", "amd64"))
 		self.assertIsNotNone(
-		    self.mod._index_stanza(index, "libfoo", "1.0", "i386"))
+		    self.mod._index_stanza(index.splitlines(True), "libfoo", "1.0", "i386"))
 
 	def test_an_arch_all_package_is_still_found(self):
 		"""The counterpart, and the reason the test above is about foreign
@@ -2762,7 +2762,7 @@ class TestAncestorRecovery(unittest.TestCase):
 		index = ("Package: libfoo\nVersion: 1.0\nArchitecture: all\n"
 		         "Filename: pool/f.deb\nSize: 3\nSHA256: x\n\n")
 		self.assertIsNotNone(
-		    self.mod._index_stanza(index, "libfoo", "1.0", "amd64"))
+		    self.mod._index_stanza(index.splitlines(True), "libfoo", "1.0", "amd64"))
 
 	def test_a_diversion_is_not_read_as_a_package_name(self):
 		"""dpkg-query answers a diverted path with
@@ -3684,6 +3684,91 @@ class TestNduSolveAgainstBruteForce(unittest.TestCase):
 		self.assertGreater(solved, 50, "the solve path was barely exercised")
 
 
+class TestNduAgainstBruteForce(unittest.TestCase):
+	"""Alternatives, provides by version, conflicts from either side and
+	installed packages, on graphs small enough to try every combination.
+	A change to the search that skips too much shows here as a wall where
+	there is an answer, and one that checks too little as a plan that is
+	none; both did, while it was written, in two cases of a hundred."""
+
+	def index(self, tree):
+		return types.SimpleNamespace(
+		    all_versions=lambda n: tree.get(n, []),
+		    has=lambda n: n in tree,
+		    provides_of=lambda n: [
+		        (name, a[2]) for name, sts in tree.items() for st in sts
+		        for alts in em.parse_depends(st.get("Provides", ""))
+		        for a in alts if a[0] == n])
+
+	def sound(self, world):
+		gives = em.DpkgBackend._inst_provides(world)
+		return all(
+		    all(any(em.dep_givers(a, world, gives) for a in alts)
+		        for alts in em.parse_depends(st.get("Depends", "")))
+		    and not any(other != name for alts in em.parse_depends(
+		        st.get("Conflicts", "")) for other in em.dep_givers(
+		            alts[0], world, gives))
+		    for name, st in world.items())
+
+	def graph(self, rnd):
+		names = list("abcdef")[:rnd.randint(3, 6)]
+
+		def dep(me):
+			name = rnd.choice([n for n in names + ["virt"] if n != me])
+			return (name + rnd.choice(["", "", " (>= 2)", " (<< 2)", " (= 1)",
+			                           " (= 2)", " (<< 3)"]))
+		tree = {}
+		for name in names:
+			tree[name] = []
+			for v in sorted(rnd.sample([1, 2, 3], rnd.randint(1, 3)),
+			                reverse=True):
+				st = {"Package": name, "Version": str(v), "Depends": ", ".join(
+				    " | ".join(dep(name) for _ in range(rnd.choice([1, 1, 2])))
+				    for _ in range(rnd.randint(0, 3)))}
+				if rnd.random() < .25:
+					st["Conflicts"] = dep(name)
+				if rnd.random() < .2:
+					st["Provides"] = rnd.choice(["virt", f"virt (= {v})"])
+				tree[name].append(st)
+		inst = {}
+		for name in rnd.sample(names, rnd.randint(0, 2)):
+			more = {**inst, name: rnd.choice(tree[name])}
+			if self.sound(more):
+				inst = more
+		return names, tree, inst
+
+	def possible(self, names, tree, inst, target):
+		free = [n for n in names if n not in inst]
+		for pick in itertools.product(*[[None] + tree[n] for n in free]):
+			world = {**inst, **{n: st for n, st in zip(free, pick) if st}}
+			if target in world and self.sound(world):
+				return True
+		return False
+
+	def test_it_finds_a_plan_exactly_where_there_is_one(self):
+		rnd, seen = random.Random(1), {True: 0, False: 0}
+		for i in range(600):
+			names, tree, inst = self.graph(rnd)
+			target = next(n for n in names if n not in inst)
+			with self.subTest(i=i, tree=tree, inst=inst, target=target), \
+			     contextlib.redirect_stdout(io.StringIO()):
+				want = self.possible(names, tree, inst, target)
+				seen[want] += 1
+				try:
+					plan, _ = em.ndu_search(
+					    self.index(tree), inst,
+					    em.DpkgBackend._inst_provides(inst), [target],
+					    [target], False)
+				except (em.NduWall, RuntimeError) as e:
+					self.assertFalse(want, f"missed: {e}")
+					continue
+				self.assertTrue(want, f"not a plan: {plan}")
+				moved = {st["Package"]: st for st in plan}
+				self.assertFalse(set(moved) & set(inst), "something moved")
+				self.assertTrue(self.sound({**inst, **moved}), plan)
+		self.assertGreater(min(seen.values()), 100)
+
+
 class TestNduSearch(unittest.TestCase):
 	"""The escalating wrapper. The cheap pass takes the first alternative of
     every `a | b`, as apt and dpkg do; only when that fails is it worth
@@ -3697,13 +3782,15 @@ class TestNduSearch(unittest.TestCase):
 		self.said = []
 		self.mod.einfo = self.said.append
 
-	# app needs `liba | libb`. liba, the first choice, demands a newer libc
-	# than is installed; libb is fine. Only branching resolves it.
+	# app needs `liba | libb` and tool, which goes with libb alone. liba, the
+	# first choice, can go in and tool as well, only not together: that is no
+	# fault of either to be seen beforehand, and only branching resolves it.
 	def alternative_graph(self):
 		return FakeIndex({
-		    "app": [stanza("app", "1.0", depends="liba | libb")],
-		    "liba": [stanza("liba", "1.0", depends="libc (>= 2.0)")],
+		    "app": [stanza("app", "1.0", depends="liba | libb, tool")],
+		    "liba": [stanza("liba", "1.0")],
 		    "libb": [stanza("libb", "1.0")],
+		    "tool": [{**stanza("tool", "1.0"), "Conflicts": "liba"}],
 		    "libc": [stanza("libc", "2.0"), stanza("libc", "1.0")],
 		})
 
@@ -3717,8 +3804,8 @@ class TestNduSearch(unittest.TestCase):
 		return self.mod.ndu_search(idx, installed(("libc", "1.0")), {},
 		                           ["app"], {"app"}, False, **kw)
 
-	def test_the_cheap_pass_alone_walls_on_this_graph(self):
-		with self.assertRaises(self.mod.NduWall):
+	def test_the_cheap_pass_alone_fails_on_this_graph(self):
+		with self.assertRaises(RuntimeError):
 			self.mod.ndu_solve(self.alternative_graph(),
 			                   installed(("libc", "1.0")), {}, ["app"],
 			                   {"app"}, False)
@@ -3735,7 +3822,7 @@ class TestNduSearch(unittest.TestCase):
 		self.assertTrue(any("exhaustive" in s for s in self.said))
 
 	def test_backtrack_zero_disables_the_retry(self):
-		with self.assertRaises(self.mod.NduWall):
+		with self.assertRaises(RuntimeError):
 			self.search(self.alternative_graph(), backtrack=0)
 		self.assertFalse(self.said)
 
@@ -3747,9 +3834,9 @@ class TestNduSearch(unittest.TestCase):
 			self.search(self.no_alternative_graph())
 		self.assertFalse(self.said, "should not have escalated")
 
-	def test_a_genuine_wall_survives_the_exhaustive_pass(self):
+	def test_a_genuine_wall_needs_no_second_pass(self):
 		"""Both alternatives need a newer libc, so there is no way through
-        and the wall is real."""
+        and the wall is real: known before any search, whatever is chosen."""
 		idx = FakeIndex({
 		    "app": [stanza("app", "1.0", depends="liba | libb")],
 		    "liba": [stanza("liba", "1.0", depends="libc (>= 2.0)")],
@@ -3758,7 +3845,7 @@ class TestNduSearch(unittest.TestCase):
 		})
 		with self.assertRaises(self.mod.NduWall) as cm:
 			self.search(idx)
-		self.assertTrue(any("exhaustive" in s for s in self.said))
+		self.assertFalse(self.said)
 		self.assertEqual([m["name"] for m in cm.exception.movers], ["libc"])
 
 	def test_the_first_failure_is_the_one_reported(self):
