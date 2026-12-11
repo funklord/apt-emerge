@@ -236,11 +236,17 @@ uninstall:
 # debian/.debhelper, which dh_prep never empties. Not dh_clean: it also
 # deletes every *.orig, *.rej and *~ in the tree. From clean stays
 # `make clean deb`.
+#
+# The last version's packages go from $(DEB_DIR) before this one's come:
+# with both there, `apt-get install ./*.deb` takes the last file named, and
+# 1.02_ sorts after 1.02-015_.
 deb: version-check
 	rm -f debian/debhelper-build-stamp debian/files
 	rm -rf debian/.debhelper
 	dpkg-buildpackage --build=binary --no-sign -nc
 	mkdir -p $(DEB_DIR)
+	rm -f $(DEB_DIR)/$(PACKAGE)_*.deb $(DEB_DIR)/$(PACKAGE)_*.buildinfo \
+	      $(DEB_DIR)/$(PACKAGE)_*.changes
 	set -e; ver=$$(dpkg-parsechangelog -SVersion); \
 	arch=$$(dpkg-architecture -qDEB_HOST_ARCH); \
 	moved=0; \
