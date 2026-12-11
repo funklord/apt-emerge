@@ -8546,7 +8546,7 @@ class TestUninterrupted(unittest.TestCase):
 	def test_a_child_is_out_of_the_terminals_reach_and_finishes(self):
 		done = os.path.join(self.dir, "done")
 		cmd = ["sh", "-c", f"kill -INT {os.getpid()}; sleep .2; "
-		                   f"ps -o sid= -p $$; touch {done}"]
+		                   f"cut -d' ' -f6 /proc/$$/stat; touch {done}"]
 		with self.mod.uninterrupted() as shield:
 			r = self.mod.capture(cmd)
 		self.assertTrue(shield.asked)
