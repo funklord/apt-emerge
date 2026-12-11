@@ -8594,6 +8594,39 @@ class TestParsedOutputIsNotTranslated(unittest.TestCase):
 			self.assertEqual(env.get("DEBIAN_FRONTEND"), "noninteractive")
 
 
+class TestRenamed(unittest.TestCase):
+	"""A library under a new name is not something the user loses. On the
+	apt backend it was: a release upgrade picked up after a kill refused to
+	go on over libreadline8, "which you selected"."""
+
+	NEW = {"Package": "libq1t64", "Version": "2", "Replaces": "libq1",
+	       "Provides": "libq1 (= 2)"}
+
+	def test_what_counts_as_one(self):
+		rival = {"Package": "m2", "Replaces": "other", "Provides": "mta"}
+		gone = [("libq1", "1"), ("m1", "1"), ("libq1:i386", "1")]
+		self.assertEqual(em.renamed(gone, {"libq1t64": self.NEW, "m2": rival}),
+		                 {"libq1": "libq1t64"})
+		self.assertEqual(em.renamed(gone, {"libq1t64:i386": self.NEW}),
+		                 {"libq1:i386": "libq1t64:i386"})
+
+	def test_the_apt_backend_goes_on_and_keeps_it_selected(self):
+		mod = load()
+		be = mod.AptBackend()
+		be.removals = [("libq1", "1")]
+		be.plan_stanzas = lambda merges: {"libq1t64": self.NEW}
+		be._manual_set = lambda: {"libq1", "app"}
+		be._action, be._atoms = ["dist-upgrade"], []
+		ran = []
+		mod.capture = lambda cmd, env=None: (ran.append(cmd), types.
+		    SimpleNamespace(stdout="", stderr="", returncode=0))[1]
+		with contextlib.redirect_stdout(io.StringIO()):
+			mod.show_removals(be, be.removals,
+			                  {"pretend": False, "ask": False})
+			be._apply_marks({"libq1", "app"}, False)
+		self.assertIn(["apt-mark", "manual", "libq1t64"], ran)
+
+
 class TestUninterrupted(unittest.TestCase):
 	"""^C or a closed terminal in the middle of a postinst killed dpkg and
 	left the package half configured. Real signals and real children."""

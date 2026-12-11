@@ -3684,6 +3684,22 @@ def print_removals(removals, selected):
 	ewarn(f"{len(removals)} installed package(s) would be REMOVED to make "
 	      f"way for this merge.")
 
+def renamed(removals, stanzas):
+	"""{removed: the planned package that is it under a new name}: one that
+    replaces it and provides it, as libssl3t64 does libssl3. `stanzas` is
+    the plan, {name: stanza}. Taking the old one away loses nothing."""
+	def names(st, field):
+		return {a[0] for alts in parse_depends(st.get(field, ""))
+		        for a in alts}
+	out = {}
+	for old, _ in removals:
+		for new, st in stanzas.items():
+			if (old.partition(":")[2] == new.partition(":")[2]
+			        and bare(old) in names(st, "Replaces")
+			        and bare(old) in names(st, "Provides")):
+				out.setdefault(old, new)
+	return out
+
 def removals_need_consent(removals, selected):
 	"""The error lines for a merge that would remove something the user chose,
     when nothing is going to ask. Empty when it may go ahead: a conflicting
@@ -3780,6 +3796,8 @@ def show_removals(be, removals, opts, about_to_ask=False):
 	if not removals:
 		return
 	selected = be._manual_set()
+	if any(n in selected for n, _ in removals):
+		selected = selected - set(be._renamed())
 	print_removals(removals, selected)
 	if opts["pretend"]:
 		return
@@ -5286,14 +5304,7 @@ class DpkgBackend:
 		return {st["Package"]: st for st in self._plan}
 
 	def _renamed(self):
-		"""{removed: the planned package that is it under a new name}: one
-		that replaces it and provides it, as libssl3t64 does libssl3."""
-		def names(st, field):
-			return {a[0] for alts in parse_depends(st.get(field, ""))
-			        for a in alts}
-		return {n: st["Package"] for n, _ in self.removals
-		        for st in reversed(self._plan)
-		        if n in names(st, "Replaces") and n in names(st, "Provides")}
+		return renamed(self.removals, self.plan_stanzas(None))
 
 	def _forget_removed(self, here=()):
 		"""Take what the merge took away out of the world file, and put it in
@@ -7238,6 +7249,9 @@ class AptBackend:
 		out = capture(["dpkg-deb", "-f", atom, "Package"]).stdout.strip()
 		return out or atom
 
+	def _renamed(self):
+		return renamed(self.removals, self.plan_stanzas(self._merges))
+
 	def _apply_marks(self, before, oneshot, named=None):
 		"""Correct apt's manual-install marks after a merge.
 
@@ -7259,6 +7273,13 @@ class AptBackend:
 		typed = {self._package_named(a) for a in getattr(self, "_atoms", [])}
 		atoms = [a for a in typed if a not in before]
 		keep = set() if oneshot else typed
+		if any(n in before for n, _ in self.removals):
+			# @selected follows a package to its new name
+			heirs = {new for old, new in self._renamed().items()
+			         if old in before}
+			if heirs:
+				capture(["apt-mark", "manual", *sorted(heirs)])
+				before = before | heirs
 		names = self._named_packages() if named is None else list(named)
 		extra = sorted({p for p in names if p not in before and p not in keep})
 		if extra:
