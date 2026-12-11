@@ -2569,6 +2569,17 @@ class SignatureVerificationEndToEnd(Narrated):
 			self.sync()
 
 
+@unittest.skipUnless(shutil.which("sqv"), "sqv unavailable")
+class SignatureVerificationWithSqv(SignatureVerificationEndToEnd):
+	"""All of it again with what a minimal Debian 13 has in gpgv's place."""
+
+	def load(self):
+		m = super().load()
+		self.assertIn("--cleartext", m.capture(["sqv", "--help"]).stdout)
+		m.signature_tool = lambda: "sqv"
+		return m
+
+
 @unittest.skipUnless(HAVE_GPG, "gpg/gpgv unavailable")
 @unittest.skipUnless(HAVE_DPKG_DEB, "dpkg-deb unavailable")
 class AncestorRecoveryEndToEnd(Narrated):

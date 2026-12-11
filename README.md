@@ -48,7 +48,7 @@ How it differs from what you would otherwise use:
   display manager and so ends the session.
 - **dpkg alone**, on a machine without apt, installs a `.deb` you already
   have and resolves nothing. apt-emerge's dpkg backend reads your sources,
-  fetches signed indexes and checks them with `gpgv`, resolves dependencies
+  fetches signed indexes and checks them with `gpgv` or `sqv`, resolves dependencies
   itself, verifies each download's SHA256 and keeps a real world file --
   still one file you can `scp` onto the box.
 - **pip** is refused by Debian's Python (PEP 668), and **pipx** or a
@@ -256,7 +256,7 @@ is restarted. After a merge, and in `emerge --info`:
 ```
 
 **Signature verification on the dpkg backend.** `--sync` checks the
-archive's InRelease or Release signature with `gpgv`, honouring `signed-by`,
+archive's InRelease or Release signature with `gpgv` or `sqv`, honouring `signed-by`,
 then checks each index against the hashes inside it. A failure is fatal;
 being unable to check only warns, so unsigned local repositories keep
 working.

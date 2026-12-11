@@ -4526,7 +4526,9 @@ def decompress_bounded(raw, ext, limit=MAX_INDEX_BYTES):
 # over Release -- and the index against the hashes inside it -- anchors it.
 #
 # gpgv is the whole dependency: it is a single verify-only binary from
-# gnupg, not apt, so an apt-less box can still have it.
+# gnupg, not apt, so an apt-less box can still have it. Or sqv, which Debian
+# has in its place since 13: a minimal system there has no gpgv, and went
+# unchecked.
 
 TRUSTED_DIR = "/etc/apt/trusted.gpg.d"
 TRUSTED_LEGACY = "/etc/apt/trusted.gpg"
@@ -4603,8 +4605,18 @@ def release_hashes(text):
 	return hashes
 
 
+def signature_tool():
+	"""What can check a signature here: "gpgv", "sqv" or None. An sqv from
+    before --cleartext cannot read an InRelease."""
+	if shutil.which("gpgv"):
+		return "gpgv"
+	if shutil.which("sqv") and "--cleartext" in capture(
+	    ["sqv", "--help"]).stdout:
+		return "sqv"
+	return None
+
 class Verifier:
-	"""Checks repository metadata signatures with gpgv.
+	"""Checks repository metadata signatures with gpgv or sqv.
 
     A failed check is fatal. Being *unable* to check is not: an embedded box
     may have no gpgv, and a USB-stick repo has no Release at all. Those warn
@@ -4622,10 +4634,12 @@ class Verifier:
 		# Set by a caller that noticed a request stall rather than fail, so
 		# the rest of a pass can stop asking. Nothing in --sync reads it.
 		self.stalled = False
-		self.enabled = enabled and bool(shutil.which("gpgv"))
+		self.tool = signature_tool() if enabled else None
+		self.enabled = self.tool is not None
 		if enabled and not self.enabled:
-			ewarn("gpgv not found: repository signatures will NOT be checked "
-			      "(install gpgv, or pass --no-verify to silence this).")
+			ewarn("neither gpgv nor sqv found: repository signatures will NOT "
+			      "be checked (install one, or pass --no-verify to silence "
+			      "this).")
 		self._rings = {}          # signed_by -> keyring path or None
 		self._releases = {}       # (base, suite) -> verified text or None
 		self._tmp = None          # finalizer for the scratch directory
@@ -4692,7 +4706,29 @@ class Verifier:
 		self._rings[signed_by] = path
 		return path
 
+	def _signed_text(self, ring, raw):
+		"""What an InRelease's signature covers, False where it is bad, None
+		where there is no signed text in it."""
+		path = self._tmpfile(raw, ".InRelease")
+		if self.tool == "sqv":
+			out = path + ".signed"
+			r = subprocess.run(["sqv", "--keyring", ring, "--output", out,
+			                    "--cleartext", path],
+			                   stdout=subprocess.DEVNULL,
+			                   stderr=subprocess.PIPE)
+			if r.returncode != 0:
+				return False
+			with open(out, encoding="utf-8", errors="replace") as f:
+				return f.read()
+		return (clearsigned_payload(raw.decode("utf-8", "replace"))
+		        if self._gpgv(ring, path) else False)
+
 	def _gpgv(self, ring, sig_path, data_path=None):
+		if self.tool == "sqv":
+			return subprocess.run(
+			    ["sqv", "--keyring", ring, "--signature-file", sig_path,
+			     data_path], stdout=subprocess.DEVNULL,
+			    stderr=subprocess.PIPE).returncode == 0
 		cmd = ["gpgv", "--keyring", ring, sig_path]
 		if data_path:
 			cmd.append(data_path)
@@ -4721,9 +4757,8 @@ class Verifier:
 		# InRelease (inline signature) first, then detached Release+Release.gpg
 		try:
 			raw = fetch(stem + "InRelease", timeout=self.timeout)
-			if self._gpgv(ring, self._tmpfile(raw, ".InRelease")):
-				text = clearsigned_payload(raw.decode("utf-8", "replace"))
-			else:
+			text = self._signed_text(ring, raw)
+			if text is False:
 				raise RuntimeError(
 				    f"{base} {suite}: InRelease signature verification "
 				    f"FAILED (bad signature, or signed by an untrusted key)")
@@ -8620,7 +8655,7 @@ def _snapshot_deb(verifier, name, version, arch, when, into,
     The timestamped tree is laid out exactly like the live archive, so the
     only new thing is the base URL."""
 	if not verifier.enabled:
-		ewarn("cannot verify a recovered ancestor without gpgv; "
+		ewarn("cannot verify a recovered ancestor without gpgv or sqv; "
 		      "not fetching one")
 		return None
 	for base, suite, comps, signed_by in with_older_suites(read_sources()):
@@ -9890,8 +9925,8 @@ def show_info(backend_flag):
 	row("Locale", ", ".join(
 	    f"{v}={os.environ[v]}" for v in ("LANG", "LANGUAGE", "LC_ALL")
 	    if os.environ.get(v)) or "unset")
-	row("gpgv", shutil.which("gpgv") or "not installed (archive signatures "
-	                                    "cannot be checked)")
+	row("gpgv", shutil.which(signature_tool() or "gpgv")
+	    or "not installed, nor sqv (archive signatures cannot be checked)")
 	row("lzma", "available" if lzma else "absent (--sync falls back to .gz)")
 
 	try:
