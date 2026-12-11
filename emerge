@@ -3907,6 +3907,36 @@ def installed_state():
 	    {n: sorted(set(a)) for n, a in arches.items() if len(set(a)) > 1})
 	return inst
 
+def half_done():
+	"""{name: stanza} of what dpkg unpacked and did not finish configuring,
+    or did not finish unpacking. installed_state() leaves these out, so a
+    resolver that asks it alone takes them for absent."""
+	with open(STATUS, errors="replace") as f:
+		return {st["Package"]: st for st in parse_stanzas(f.read())
+		        if st.get("Status", "").split()[-1:] in (
+		            ["unpacked"], ["half-configured"], ["half-installed"])}
+
+def stuck_packages(inst, undone):
+	"""Those of `undone`, half_done(), that `dpkg --configure` cannot finish:
+    half unpacked, or needing or broken by something as things are now."""
+	whole = {**inst, **undone}
+	gives = DpkgBackend._inst_provides(whole)
+	stuck = {n for n, st in undone.items()
+	         if "reinstreq" in st["Status"] or st["Status"].endswith(
+	             "half-installed")
+	         or any(not any(dep_givers(a, whole, gives) for a in alts)
+	                for field in ("Pre-Depends", "Depends")
+	                for alts in parse_depends(st.get(field, "")))}
+	return stuck | broken_by(undone, whole)
+
+def broken_by(names, whole):
+	"""Those of `names` that something in `whole` breaks or conflicts with."""
+	gives = DpkgBackend._inst_provides(whole)
+	return {hit for n, st in whole.items() for field in ("Breaks", "Conflicts")
+	        for alts in parse_depends(st.get(field, ""))
+	        for hit in dep_givers(alts[0], whole, gives)
+	        if hit != n and hit in names}
+
 NATIVE = None                     # native_arch(), asked once by arch_name()
 
 def arch_name(name, arch):
@@ -5148,6 +5178,10 @@ class DpkgBackend:
 
 	def resolve(self, targets, update=False, deep=False,
 	            no_dep_upgrade=False, allow=None):
+		# the one architecture there is here may be named
+		targets = [t if t.endswith(".deb") or t.startswith(("/", "."))
+		           else t.replace(f":{native_arch('all')}", "", 1)
+		           for t in targets]
 		debs = [t for t in targets if t.endswith(".deb")]
 		exact = [t for t in targets if atom_name(t) != t]
 		if len(debs) < len(targets) or (os.path.isdir(TREE_DIR)
@@ -5156,6 +5190,9 @@ class DpkgBackend:
 		# else: files alone, on a box that has never synced
 		self.versions = self.versions or {}
 		inst = installed_state()
+		undone = half_done()
+		stuck = stuck_packages(inst, undone) if undone else set()
+		inst.update({n: st for n, st in undone.items() if n not in stuck})
 		self._warn_multiarch()
 		iprov = self._inst_provides(inst)
 		pins = {}
@@ -5209,8 +5246,19 @@ class DpkgBackend:
 			merges = self._resolve_no_upgrade(worklist, atoms, inst, iprov,
 			                                  update, allow)
 		else:
-			merges = self._resolve_whole(worklist, atoms, inst, iprov, update,
-			                             pins)
+			# What a merge cut short left behind is finished along with any
+			# other: taken for absent, openssh-server stayed half configured
+			# at the old release while "no outdated packages" were found.
+			merges = self._resolve_whole(
+			    worklist + sorted(stuck.difference(worklist)), atoms, inst,
+			    iprov, update, pins)
+			merges = [(n, new, undone[n]["Version"] if n in stuck else old, *r)
+			          for n, new, old, *r in merges]
+			after = {**inst, **undone,
+			         **{st["Package"]: st for st in self._plan}}
+			lost = broken_by(stuck - {m[0] for m in merges}, after)
+			self.removals += [(n, undone[n]["Version"]) for n in sorted(lost)
+			                  if not is_protected(undone[n])]
 		if self.onlydeps:
 			# The targets go, their dependencies stay, and nobody is recorded.
 			self._atoms = []
@@ -5268,20 +5316,25 @@ class DpkgBackend:
 	removals = ()
 
 	def resolve_repair(self):
-		"""Nothing beyond what dpkg can configure: what is missing for it is
-		named by dpkg, and `emerge` of that is an ordinary merge."""
-		return []
+		"""What dpkg cannot configure as things are, at the version the tree
+		has, with what that needs. Without a tree, dpkg's own say is left."""
+		if not (os.path.isdir(TREE_DIR) and os.listdir(TREE_DIR)):
+			self.removals = []
+			return []
+		return self.resolve([], update=True)
 
 	def _now_called(self, name):
 		"""The package that is `name` now, where the tree has no `name`: it
 		replaces it as well as providing it, which a mere rival --
-		liboss4-salsa-asound2 beside libasound2t64 -- does not."""
+		liboss4-salsa-asound2 beside libasound2t64 -- does not. Where
+		several do, as every mail server does with mail-transport-agent,
+		the name is a virtual one and none of them is it."""
 		if name in self.pkgs:
 			return None
-		return next((p for p, _ in self.provides.get(name, [])
-		             if any(a[0] == name for alts in parse_depends(
-		                 self.pkgs[p].get("Replaces", "")) for a in alts)),
-		            None)
+		heirs = {p for p, _ in self.provides.get(name, [])
+		         if any(a[0] == name for alts in parse_depends(
+		             self.pkgs[p].get("Replaces", "")) for a in alts)}
+		return heirs.pop() if len(heirs) == 1 else None
 
 	def _resolve_inner(self, worklist, atoms, inst, iprov, update, pins,
 	                   moving=()):
@@ -5370,8 +5423,13 @@ class DpkgBackend:
 			st = candidate(t)
 			if st is None and t not in self.provides:
 				if t in atoms:
-					raise RuntimeError(f'there are no packages to satisfy "{t}"')
+					raise RuntimeError(f'there are no packages to satisfy "{t}"'
+					                   + maybe_meant(t, self.pkgs))
 				continue                    # set member no longer in repos
+			if st is None and t in atoms and not self._now_called(t):
+				givers = {p for p, _ in self.provides[t]}
+				if len(givers) > 1:
+					raise RuntimeError(only_virtual(t, givers))
 			if st is None and t in inst and t not in atoms \
 			   and not self._now_called(t):
 				continue                    # nor is what only stands in for it
@@ -5570,12 +5628,14 @@ class DpkgBackend:
 
 		# deps were appended after their dependents, so reversing the plan
 		# gives install order: dependencies first, targets last
-		staying = {n: st for n, st in installed_state().items()
+		here = installed_state()
+		undone = half_done()
+		staying = {n: st for n, st in here.items()
 		           if n not in {gone for gone, _ in self.removals}}
 		seq = unpack_order(list(reversed(list(zip(self._plan, debs)))),
 		                   staying)
 		orphans, before, after = removal_points(
-		    seq, [n for n, _ in self.removals], installed_state())
+		    seq, [n for n, _ in self.removals], {**undone, **here})
 
 		def take_away(names):
 			"""What the plan showed as [uninstall]. Forced past those that
@@ -5596,11 +5656,13 @@ class DpkgBackend:
 		def configure_all(what, names=("-a",)):
 			r = capture(["dpkg", "--force-confold", "--force-confdef",
 			             "--configure", *names], env=dpkg_env())
-			if r.returncode != 0:
+			if r.returncode != 0 and what:
 				etool(r.stderr)
 				abort(what)
 
 		take_away(orphans)
+		if undone:
+			configure_all(None)              # as far as that goes now
 		for i, (st, deb) in enumerate(seq, 1):
 			pv = f"{st['Package']}-{st['Version']}"
 			# dpkg refuses to unpack a package whose Pre-Depends is merely
@@ -5616,9 +5678,11 @@ class DpkgBackend:
 				configure_all(f"configure phase failed before {pv}", first)
 				waiting.difference_update(first)
 			if _shield.asked:
-				configure_all("Interrupted, and the configure phase failed")
+				# what still waits for the rest of the plan stays unpacked
+				configure_all(None)
 				abort(f"Interrupted; {total - i + 1} of {total} package(s) "
-				      f"not installed.", 130)
+				      f"not installed. The same command again goes on from "
+				      f"here.", 130)
 			print(f"{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
 			take_away(before.get(st["Package"]))
 			r = capture(["dpkg", "--force-confold", "--force-confdef",
@@ -6054,6 +6118,12 @@ class AptBackend:
 		                  and self._candidate(p)]
 		return held + self._kept_out
 
+	@staticmethod
+	def _names(prefix=None):
+		"""Every name apt knows, what is only provided included."""
+		return capture(["apt-cache", "-o", "APT::Cache::AllNames=true",
+		                "pkgnames"] + [prefix] * bool(prefix)).stdout.split()
+
 	def _simulate(self):
 		"""apt's own plan for self._action: `(stdout, [(name, new, old)])`,
 		named as arch_name() does."""
@@ -6062,8 +6132,16 @@ class AptBackend:
 		            + self._action, env=parse_env())
 		self.left_out = kept_back(r.stdout)
 		if r.returncode != 0:
-			raise RuntimeError((r.stderr or r.stdout).strip()
-			                   .replace("E: ", "") + resume_hint())
+			said = (r.stderr or r.stdout).strip().replace("E: ", "")
+			m = re.search(r"^Package (\S+) is a virtual package provided by:"
+			              r"\n((?:  .*\n)+)", r.stdout, re.M)
+			if m:
+				said = only_virtual(m[1], [line.split()[0] for line
+				                           in m[2].splitlines()])
+			m = re.search(r"Unable to locate package (\S+)", said)
+			if m:
+				said += maybe_meant(m[1], self._names())
+			raise RuntimeError(said + resume_hint())
 		raw = []
 		for line in r.stdout.splitlines():
 			m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ",
@@ -6078,6 +6156,12 @@ class AptBackend:
 	def resolve(self, targets, update=False, deep=False,
 	            no_dep_upgrade=False, allow=None):
 		atoms, members, had_world = self.expand_sets(targets)
+		for name in {bare(atom_name(a)) for a in atoms
+		             if not a.endswith(".deb")}:
+			# A dot makes a regular expression of a name apt does not know.
+			if re.search(r"[.+]", name) and name not in self._names(name):
+				raise RuntimeError(f"Unable to locate package {name}"
+				                   + maybe_meant(name, self._names()))
 		if self.exclude:
 			atoms = [a for a in atoms
 			         if not excluded(atom_name(a), self.exclude)]
@@ -9078,6 +9162,22 @@ CATEGORY_RE = re.compile(r"[a-z][a-z0-9]*(-[a-z0-9]+)*")
 # and does not. The position is what tells them apart.
 VERSION_OP_RE = re.compile(r"^(>=|<=|!=|~|=|>|<)")
 
+# What apt-get reads as a glob, a regular expression or a pattern, where a
+# name is not found as written: `emerge 'nano*'` was 'nan' and any number of
+# o's, anywhere in a name, and 800 packages. And `nano-` is its "remove nano".
+PATTERN_RE = re.compile(r"[*?\[\]^$|(){}\\]")
+
+def maybe_meant(name, names):
+	"""Portage's line for a name that is nothing: what is spelt like it."""
+	close = difflib.get_close_matches(name, names, 3, 0.75)
+	return f"\nMaybe you meant any of these: {', '.join(close)}?" if close else ""
+
+def only_virtual(name, givers):
+	"""The refusal where a name stands for several packages. Taking whichever
+    the index lists first made `emerge mail-transport-agent` a lottery."""
+	return (f'"{name}" is a virtual package. Name one of those that provide '
+	        f"it:\n    " + " ".join(sorted(givers)))
+
 
 def configured_releases():
 	"""The releases the sources name. No Portage category looks like one."""
@@ -9110,6 +9210,13 @@ def translate_atom(atom):
 	# of the way, or `emerge ./sl.deb` becomes `emerge sl.deb`.
 	if atom.startswith(("./", "../", "/")) or atom.endswith(".deb"):
 		return atom, None
+
+	if PATTERN_RE.search(atom) or re.search(r"[^/=]-$", atom):
+		return atom, [
+		    f"'{atom}' is not a valid package atom.",
+		    "    A name is taken as it is written. `emerge -s` searches for a "
+		    "pattern,",
+		    "    and `emerge -C` is what removes."]
 
 	if VERSION_OP_RE.match(atom):
 		return atom, [
@@ -9464,6 +9571,17 @@ def resume(be, opts):
 	if merges or be.removals:
 		be.merge(merges, [], dict(opts, oneshot=True, fetchonly=False))
 	left = unfinished_packages()
+	if left and be.name == "dpkg" and not opts["ask"]:
+		# A killed dpkg's last steps are in its journal, and in the status
+		# file only since the run above: look again at what that shows.
+		try:
+			merges = be.resolve_repair()
+		except RuntimeError as e:
+			eblock(str(e)); sys.exit(1)
+		if merges or be.removals:
+			show_removals(be, be.removals, opts)
+			be.merge(merges, [], dict(opts, oneshot=True, fetchonly=False))
+			left = unfinished_packages()
 	if left:
 		if r.returncode != 0:
 			etool(r.stderr)
@@ -9675,7 +9793,10 @@ def main(argv):
 
 	# Portage spellings, before anything hands them to apt in its own words.
 	translated, complaints = [], []
+	searching = opts["search"] or opts["searchdesc"]
 	for pkg in pkgs:
+		if searching and PATTERN_RE.search(pkg):
+			translated.append(pkg); continue
 		name, complaint = translate_atom(pkg)
 		translated.append(name)
 		if complaint:

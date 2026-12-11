@@ -2880,6 +2880,25 @@ nothing to upgrade. Four things were in the way:
   whatever still waits for the rest of the plan. `configured_first()` names
   what the pre-dependency needs, and only that is configured.
 
+**What a merge cut short leaves is finished by the next one**, whichever it
+is. `installed_state()` leaves out a half configured package, so after a kill
+half way to trixie openssh-server counted as absent, stayed broken at the old
+version, and `-uD @world` found nothing to do. `stuck_packages()` picks those
+dpkg cannot configure as things are, and they join the worklist of any merge,
+`--resume` included; the others count as installed. Ten interruptions and
+kills at random points in three containers, going on with the same command or
+`--resume`, each ended at 13.8 with `apt-get check` silent.
+
+### A name is a name (2026-12-11)
+
+apt-get takes a name it does not know for a glob, a regular expression (a dot
+is enough) or an instruction. `emerge 'nano*'` was 800 packages, with nothing
+asked, and `emerge nano-` removed nano. Both are refused in Portage's words,
+for every action but `--search`, and a name with a dot or a plus is looked up
+before apt sees it. A virtual name that several packages provide is refused
+with their names, on the dpkg backend too, which took the first in its index;
+an unknown one is answered with what is spelt like it.
+
 ### Room on the disk is checked before a merge (2026-12-11)
 
 Nothing looked, and dpkg finds a full filesystem half way. `check_space()`

@@ -1551,20 +1551,23 @@ class AptlessHttpEndToEnd(Narrated):
 	def test_resume_through_main(self):
 		self.make_deb("emtest-lib", "1.0")
 		self.make_deb("emtest-http", "1.0", depends="emtest-lib")
-		self.write_index(["emtest-lib_1.0_all.deb",
-		                  "emtest-http_1.0_all.deb"], compression="gz")
+		self.write_index(["emtest-http_1.0_all.deb"], compression="gz")
 		self.m.main(["--sync"])
 		r = self.m.capture(["dpkg", "--unpack", os.path.join(
 		    self.repo, "emtest-http_1.0_all.deb")])
 		self.assertEqual(r.returncode, 0, r.stderr)
-		with self.subTest("what still lacks a dependency is named"):
+		with self.subTest("a dependency nothing offers is named"):
 			with self.assertRaises(SystemExit) as cm:
 				self.m.main(["--resume"])
 			self.assertEqual(cm.exception.code, 1)
-		self.m.main(["-1", "emtest-lib"])
+		self.write_index(["emtest-lib_1.0_all.deb",
+		                  "emtest-http_1.0_all.deb"], compression="gz")
+		self.m.main(["--sync"])
 		self.m.main(["--resume"])
 		self.assertEqual(self.m.unfinished_packages(), [])
-		self.assertEqual(self.installed().get("emtest-http"), "1.0")
+		self.assertEqual(self.installed(),
+		                 {"emtest-http": "1.0", "emtest-lib": "1.0"})
+		self.assertEqual(self.world(), [])
 
 	def test_the_merge_modifiers_through_main(self):
 		self.make_deb("emtest-lib", "1.0")

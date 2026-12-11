@@ -5239,6 +5239,58 @@ class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 				self.be._forget_removed(here + (("gone",) if here else ()))
 				self.assertEqual(world[-1], want)
 
+	def test_a_virtual_name_is_not_a_lottery(self):
+		"""The first provider in the index was taken. A real one is named,
+		and where there is one only, or a new name, it is clear enough."""
+		a = {"Package": "a-mta", "Version": "1", "Provides": "mta, one",
+		     "Conflicts": "mta", "Replaces": "mta"}
+		b = {**a, "Package": "b-mta", "Provides": "mta"}
+		with self.assertRaisesRegex(RuntimeError, "a-mta b-mta"):
+			self.planned([], [a, b], "mta")
+		self.assertEqual(self.planned([], [a, b], "one")[0], ["a-mta"])
+		self.assertEqual(self.planned([], [a, self.T64[1]], "libq1")[0],
+		                 ["libq1t64"])
+
+	def test_a_misspelt_name_is_answered_with_its_like(self):
+		nano = {"Package": "nano", "Version": "1"}
+		with self.assertRaisesRegex(RuntimeError, "any of these: nano\\?"):
+			self.planned([], [nano], "nanoo")
+		self.mod.native_arch = lambda default="": "armhf"
+		self.assertEqual(self.planned([], [nano], "nano:armhf")[0], ["nano"])
+
+	def left_behind(self, undone, inst, tree, *targets):
+		self.mod.half_done = lambda: {st["Package"]: st for st in undone}
+		return self.planned(inst, tree, *targets, update=True)
+
+	def test_what_a_cut_short_merge_left_is_finished_by_the_next(self):
+		"""Killed half way to trixie: server was half configured at 1, broken
+		by the new lib, and the next `-uD @world` found nothing to do."""
+		half = "install ok half-configured"
+		lib = {"Package": "lib", "Version": "2", "Breaks": "server (<< 2)"}
+		server = {"Package": "server", "Version": "1", "Status": half}
+		tree = [lib, {"Package": "server", "Version": "2"},
+		        {"Package": "other", "Version": "1"}]
+		for targets in ((), ("@world",), ("other",)):
+			with self.subTest(targets=targets):
+				merges, gone = self.left_behind([server], [lib], tree, *targets)
+				self.assertEqual((sorted(merges), gone), (
+				    sorted(["server", *[x for x in targets if x[0] != "@"]]),
+				    []))
+		# one no source has any more goes, as it would have then
+		self.assertEqual(self.left_behind([server], [lib], tree[:1]),
+		                 ([], ["server"]))
+
+	def test_what_only_waits_to_be_configured_is_left_to_dpkg(self):
+		waits = {"Package": "app", "Version": "1", "Depends": "lib",
+		         "Status": "install ok unpacked"}
+		lib = {"Package": "lib", "Version": "1"}
+		self.assertEqual(self.left_behind([waits], [lib], [waits, lib]),
+		                 ([], []))
+		# half unpacked, it is fetched again at whatever version
+		torn = {**waits, "Status": "install reinstreq half-installed"}
+		self.assertEqual(self.left_behind([torn], [lib], [waits, lib])[0],
+		                 ["app"])
+
 	def test_a_need_an_upgrade_stops_providing_is_filled(self):
 		"""python3-gi went in without gir1.2-girepository-2.0: the version
 		of gir1.2-glib-2.0 it replaced had provided that, the new one no
@@ -7006,6 +7058,28 @@ class TestPortageAtoms(unittest.TestCase):
 				self.assertIn(atom, joined, "the complaint should quote it")
 				self.assertIn("sl=5.02-1+b1", joined,
 				              "and name the spelling that works")
+
+	def test_a_pattern_is_not_a_name(self):
+		"""apt reads what it does not know as a pattern: `emerge 'nano*'`
+		was 800 packages, installed without a question, and `emerge nano-`
+		removed nano."""
+		for atom in ("nano*", "nan?", "^nan", "lib[ab]", "task-kde^", "nano-",
+		             "app-editors/nano-"):
+			with self.subTest(atom=atom):
+				self.assertIn("not a valid package atom",
+				              em.translate_atom(atom)[1][0])
+		for atom in ("g++", "libstdc++6", "python3.13", "x=1.0-1", "x=1~rc1"):
+			with self.subTest(atom=atom):
+				self.assertEqual(self.kept(atom), atom)
+
+	def test_a_search_still_takes_one(self):
+		mod = load()
+		asked = []
+		mod.pick_backend = lambda flag, pretend=False: types.SimpleNamespace(
+		    name="dpkg", search=lambda pattern, *a: asked.append(pattern))
+		with contextlib.redirect_stdout(io.StringIO()):
+			mod.main(["-s", "^nan(o|a)"])
+		self.assertEqual(asked, [["^nan(o|a)"]])
 
 	def test_the_whole_command_stops_rather_than_running_a_partial_list(self):
 		"""A rejected atom must not leave the others to be installed on
