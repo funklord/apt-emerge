@@ -561,6 +561,17 @@ trixie desktop — don't reintroduce them):
   unreadable the leader's `comm` is resolved on `PATH` instead, which still
   names the binary.
 
+**After a merge, what still runs the old version** (2026-12-11, after the
+holder asked how to update without a reboot and nothing could say what one
+was needed for). `outdated_processes()` reads `/proc/*/maps` for executable
+mappings marked `(deleted)` whose path exists: dpkg renames the new file over
+the old. Processes in another pid namespace are left out, since a container's
+paths are not ours. `restarts_due()` sorts them by what restarts each: a
+service from its cgroup or, under sysvinit, from the init script naming the
+executable; a user's program; the session; or a reboot, for init, dbus,
+logind, getty, the display manager and a newer kernel. It restarts nothing:
+the same scan is what a person needs to choose the moment.
+
 **Measured cost:** ~120ms once on this desktop (dominated by the single
 `dpkg-query -S`), ~2ms and empty on headless. Cached to 0ms after. Independent
 of package count → cheap enough that it runs on **every** `-a/-p/-v` merge list,

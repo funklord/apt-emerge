@@ -40,8 +40,9 @@ How it differs from what you would otherwise use:
   recovers the old shipped version from the apt cache, a repository or
   snapshot.debian.org, verified against your archive keys.
 - **needrestart** tells you after an upgrade what is still running old
-  code. apt-emerge tells you before, in the plan, which upgrades touch the
-  code your running X or Wayland session has loaded -- and tells a Debian
+  code, and offers to restart services. apt-emerge lists the services,
+  programs and desktop parts and what restarts each, and restarts nothing;
+  it also tells you before, in the plan, which upgrades touch the code your running X or Wayland session has loaded -- and tells a Debian
   rebuild apart from a new upstream version, and both from a package that
   restarts the display manager and so ends the session.
 - **dpkg alone**, on a machine without apt, installs a `.deb` you already
@@ -228,6 +229,20 @@ rebuild, marked `(session rebuild)`, nor a new upstream version, marked
 `(session)`, closes anything; after the second you are told to log out soon.
 A package whose own script restarts the display manager, as `slim`'s does, is
 marked `(ends session)`: that one closes everything you have open.
+
+**It says what an upgrade has not reached yet.** A process goes on with the
+files it started with, so a fixed library protects nothing until what uses it
+is restarted. After a merge, and in `emerge --info`:
+
+```console
+ * Still running the version from before an upgrade:
+ *   services: exim4
+ *     -> service <name> restart
+ *   session: kicker, twin
+ *     -> log out and in again
+ *   reboot: dbus-daemon, kernel 6.12.130+deb13-amd64
+ *     -> reboot when convenient
+```
 
 **Signature verification on the dpkg backend.** `--sync` checks the
 archive's InRelease or Release signature with `gpgv`, honouring `signed-by`,

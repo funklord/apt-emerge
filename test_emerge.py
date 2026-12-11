@@ -141,6 +141,10 @@ def load():
 	# dpkg-query fork, and makes session annotations deterministic.
 	mod._session_critical_cache = set()
 	mod._session_blind = False
+	# nor may what this machine happens to run appear after a merge
+	mod.stale_for_real = mod.outdated_processes
+	mod.outdated_processes = lambda: []
+	mod._new_kernel = lambda: None
 	# plans name foreign packages by architecture; which is foreign must not
 	# depend on the machine the tests run on
 	mod.NATIVE = "amd64"
@@ -8389,6 +8393,105 @@ class TestUninterrupted(unittest.TestCase):
 		self.assertEqual(before, [signal.getsignal(n) for n in
 		                          (signal.SIGINT, signal.SIGTERM)])
 		self.assertIsNone(self.mod._shield)
+
+
+class TestStillRunningTheOldVersion(unittest.TestCase):
+	"""After an upgrade nothing said what had to be restarted for it to take
+	effect: a fixed library was installed and the daemon went on without."""
+
+	def setUp(self):
+		self.mod = load()
+
+	def replace_under_a_process(self, keep):
+		d = _scratch()
+		os.makedirs(d)
+		path = os.path.join(d, "sleeper")
+		shutil.copy("/bin/sleep", path)
+		proc = subprocess.Popen([path, "30"])
+		self.addCleanup(proc.wait)
+		self.addCleanup(proc.kill)
+		end = time.monotonic() + 5
+		while (os.readlink(f"/proc/{proc.pid}/exe") != path
+		       and time.monotonic() < end):
+			time.sleep(.01)
+		if keep:
+			shutil.copy("/bin/sleep", path + ".new")
+			os.rename(path + ".new", path)       # as dpkg does it
+		else:
+			os.unlink(path)
+		return str(proc.pid), [p for p, *_ in self.mod.stale_for_real()]
+
+	def test_a_replaced_program_is_seen(self):
+		pid, stale = self.replace_under_a_process(keep=True)
+		self.assertIn(pid, stale)
+
+	def test_a_removed_one_has_no_new_version_to_run(self):
+		pid, stale = self.replace_under_a_process(keep=False)
+		self.assertNotIn(pid, stale)
+
+	def due(self, stale, services=None, pkgs=""):
+		self.mod.outdated_processes = lambda: stale
+		self.mod._service_of = lambda pid, scripts: (services or {}).get(pid)
+		real = open
+
+		def fake(path, *a, **kw):
+			if path == "/run/reboot-required.pkgs":
+				return io.StringIO(pkgs)
+			return real(path, *a, **kw)
+		self.mod.open = fake
+		return self.mod.restarts_due()
+
+	def test_each_is_told_by_what_restarts_it(self):
+		self.assertEqual(
+		    self.due([("1", "init", 0), ("20", "exim4", 100),
+		              ("21", "exim4", 0), ("30", "konsole", 1000),
+		              ("31", "twin", 1000), ("32", "tdm", 0),
+		              ("33", "Xorg", 0), ("34", "dbus-daemon", 1000),
+		              ("35", "dbus-daemon", 101), ("36", "agetty", 0)],
+		             {"20": "exim4", "21": "exim4", "35": "dbus",
+		              "32": "tdm"}, "dbus\ndbus\n"),
+		    {"services": ["exim4"], "programs": ["konsole"],
+		     "session": ["dbus-daemon", "twin"],
+		     "reboot": ["Xorg", "agetty", "dbus", "dbus-daemon", "init",
+		                "tdm"]})
+
+	def test_a_login_prompt_is_not_a_service_to_restart(self):
+		"""Restarting getty@tty1 logs out whoever is there."""
+		self.assertEqual(self.due([("9", "login", 0)], {"9": "getty@tty1"}),
+		                 {"reboot": ["login"]})
+
+	def test_the_service_is_read_from_the_cgroup(self):
+		for cgroup, want in (
+		    ("0::/system.slice/ssh.service\n", "ssh"),
+		    ("0::/system.slice/system-getty.slice/getty@tty1.service\n",
+		     "getty@tty1"),
+		    ("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+		     "x.service\n", None)):
+			with self.subTest(cgroup=cgroup):
+				self.mod._proc_text = lambda pid, name: cgroup
+				self.mod._proc_exe = lambda pid: None
+				self.assertEqual(self.mod._service_of("5", {}), want)
+
+	def test_or_from_the_init_script_that_names_the_program(self):
+		self.mod._proc_text = lambda pid, name: "0::/\n"
+		self.mod._proc_exe = lambda pid: "/usr/sbin/nosuchd"
+		self.assertEqual(self.mod._service_of(
+		    "5", {"/usr/sbin/nosuchd": "nosuch"}), "nosuch")
+
+	def test_nothing_due_says_nothing(self):
+		self.mod.restarts_due = dict
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.mod.restart_notice()
+		self.assertEqual(out.getvalue(), "")
+
+	def test_the_notice_names_them_and_what_to_do(self):
+		self.mod.restarts_due = lambda: {
+		    "programs": [f"p{i:02}" for i in range(12)], "reboot": ["init"]}
+		with contextlib.redirect_stdout(io.StringIO()) as out, \
+		     contextlib.redirect_stderr(out):
+			self.mod.restart_notice()
+		self.assertIn("p09 and 2 more", out.getvalue())
+		self.assertIn("reboot: init", out.getvalue())
 
 
 class TestMergeAftermath(unittest.TestCase):

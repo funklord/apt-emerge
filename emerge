@@ -80,6 +80,7 @@ import errno
 import fcntl
 import fnmatch
 import functools
+import glob
 import gzip
 import hashlib
 import zlib
@@ -3323,6 +3324,149 @@ def is_session_critical(name):
 	        or name.startswith(_SESSION_CRITICAL_PREFIX))
 
 
+# --- what still runs the old version ----------------------------------------
+#
+# dpkg replaces a file by renaming the new one over it. A process that has the
+# old one mapped goes on with it, and the kernel then shows that mapping as
+# "/usr/lib/libfoo.so.1 (deleted)" -- while the path exists, being the new
+# file. A security update is not in effect until such a process is restarted.
+
+_REPLACED = re.compile(r"^\S+ ..x\S* \S+ \S+ \S+ +(/.*) \(deleted\)$", re.M)
+
+# What cannot be restarted under a running system, or takes every login with
+# it: systemd and dbus upstream both say to reboot instead.
+_REBOOT_ONLY = {"dbus", "dbus-broker", "systemd-logind", "elogind", "getty",
+                "agetty", "init", "systemd", "seatd"}
+
+def _proc_text(pid, name):
+	try:
+		with open(f"/proc/{pid}/{name}", encoding="utf-8",
+		          errors="replace") as f:
+			return f.read()
+	except OSError:
+		return ""
+
+def outdated_processes():
+	"""[(pid, comm, uid)] of the processes whose code was replaced on disk
+    since they started. Only what this user may read, and not what runs in a
+    container: its files are not ours, whatever they are called."""
+	def namespace(pid):
+		try:
+			return os.readlink(f"/proc/{pid}/ns/pid")
+		except OSError:
+			return None
+	out, ours, replaced = [], namespace("self"), {}
+	for pid in sorted((d for d in os.listdir("/proc") if d.isdigit()),
+	                  key=int):
+		paths = set(_REPLACED.findall(_proc_text(pid, "maps")))
+		for path in paths - set(replaced):
+			replaced[path] = os.path.exists(path)
+		if any(replaced[p] for p in paths) and namespace(pid) == ours:
+			try:
+				uid = os.stat(f"/proc/{pid}").st_uid
+			except OSError:
+				continue                 # it has just ended
+			out.append((pid, _proc_comm(pid) or "?", uid))
+	return out
+
+def _init_scripts():
+	"""{executable: service} from the paths /etc/init.d's scripts name."""
+	found = {}
+	for script in sorted(glob.glob("/etc/init.d/*")):
+		try:
+			with open(script, encoding="utf-8", errors="replace") as f:
+				text = f.read()
+		except OSError:
+			continue
+		for path in re.findall(r"(?<![\w/.-])/(?:usr/|opt/)?[\w./+-]+", text):
+			found.setdefault(os.path.realpath(path), os.path.basename(script))
+	return found
+
+def _service_of(pid, scripts):
+	"""The service a process belongs to, or None: systemd says so in the
+    cgroup, and for a sysvinit script the executable it starts is asked."""
+	m = re.search(r"/system\.slice/(?:.*/)?([^/\n]+)\.service",
+	              _proc_text(pid, "cgroup"))
+	if m:
+		return m[1]
+	exe = _proc_exe(pid)
+	return scripts.get(os.path.realpath(exe)) if exe else None
+
+def _new_kernel():
+	"""The installed kernel that a reboot would change to, or None."""
+	release = os.uname().release
+	versions = [n[len("vmlinuz-"):] for n in
+	            map(os.path.basename, glob.glob("/boot/vmlinuz-*"))]
+	newer = [v for v in versions if vercmp(v, release) > 0]
+	if newer:
+		return f"kernel {max(newer, key=functools.cmp_to_key(vercmp))}"
+	# an update under the same name: /proc/version has the package's version
+	try:
+		with open("/proc/version") as f:
+			m = re.search(r" Debian (\S+) \(", f.read())
+	except OSError:
+		return None
+	here = installed_state().get(f"linux-image-{release}")
+	if m and here and vercmp(here["Version"], m[1]) > 0:
+		return f"kernel {here['Version']}"
+	return None
+
+def restarts_due():
+	"""{what to do: names} for what still runs the old version of something:
+    "services", "programs", "session" and "reboot"."""
+	due = {k: set() for k in ("services", "programs", "session", "reboot")}
+	stale = outdated_processes()
+	systemd = os.path.isdir("/run/systemd/system")
+	scripts = {} if systemd or not stale else _init_scripts()
+	for pid, comm, uid in stale:
+		service = _service_of(pid, scripts)
+		if pid == "1" or comm in _REBOOT_ONLY or (
+		    service and service.split("@")[0] in _REBOOT_ONLY | {"serial-getty"}):
+			due["reboot"].add(comm)
+		elif comm in _SESSION_LEADER_COMMS:
+			# the display manager and its X server outlive a logout
+			due["session" if uid else "reboot"].add(comm)
+		elif comm == "dbus-daemon":
+			due["session" if uid >= 1000 else "reboot"].add(comm)
+		elif service:
+			due["services"].add(service)
+		else:
+			due["programs"].add(comm)
+	kernel = _new_kernel()
+	if kernel:
+		due["reboot"].add(kernel)
+	try:
+		with open("/run/reboot-required.pkgs") as f:
+			due["reboot"] |= set(f.read().split())
+	except OSError:
+		pass
+	return {k: sorted(v) for k, v in due.items() if v}
+
+def restart_notice():
+	"""Say after a merge what it has not reached yet, and what would."""
+	try:
+		due = restarts_due()
+	except OSError:
+		return
+	if not due:
+		return
+
+	def names(ns):
+		return ", ".join(ns[:10]) + (f" and {len(ns) - 10} more"
+		                             if len(ns) > 10 else "")
+	how = {"services": "systemctl restart <name>"
+	                   if os.path.isdir("/run/systemd/system")
+	                   else "service <name> restart",
+	       "programs": "close and start again",
+	       "session": "log out and in again",
+	       "reboot": "reboot when convenient"}
+	print()
+	ewarn("Still running the version from before an upgrade:")
+	for what, ns in due.items():
+		ewarn(f"  {what}: {names(ns)}")
+		ewarn(f"    -> {how[what]}")
+
+
 class NduWall(Exception):
 	"""Raised when --no-dep-upgrade cannot avoid moving installed packages.
     Carries the movers so the caller can offer an escape hatch (--with /
@@ -5221,6 +5365,7 @@ class DpkgBackend:
 		print(f"{ARROW} {BGREEN('Auto-cleaning packages...')}\n")
 		einfo("GNU info directory index is up-to-date.")
 		pending_notice(conf)
+		restart_notice()
 
 	# -- unmerge & depclean --------------------------------------------------
 
@@ -5791,6 +5936,7 @@ class AptBackend:
 		# you need to be told there are config files waiting.
 		archive_settled(conf, [bare(m[0]) for m in merges])
 		pending_notice(conf)
+		restart_notice()
 		if rc != 0 and _shield.asked:
 			eblock("Interrupted; what was not installed yet is as it was."
 			       + resume_hint())
@@ -6116,6 +6262,7 @@ class AptBackend:
 		if installed:
 			archive_settled(conf, installed)
 		pending_notice(conf)
+		restart_notice()
 		if failed:
 			skipped = len(steps) - i
 			efail(f"failed to build: {', '.join(failed)}"
@@ -8255,7 +8402,9 @@ whichever comes first. --help, --version and --info answer and exit.
                  architecture and any foreign ones, the locale, whether
                  gpgv and lzma are present, how many source entries are
                  enabled, and what the graphical session looks like from
-                 here. Each line is something that has caused a real
+                 here, and what still runs the version from before an
+                 upgrade, as a merge says when it ends (all of it only for
+                 root). Each line is something that has caused a real
                  misdiagnosis. Like --version and --help, it answers and
                  exits without touching anything.
 
@@ -8824,6 +8973,10 @@ def show_info(backend_flag):
 	    else f"{len(leaders)} leader(s): "
 	         f"{', '.join(sorted({c for _, c in leaders}))}" if leaders
 	    else "none detected")
+	due = restarts_due()
+	row("Old code running", "; ".join(
+	    f"{what}: {', '.join(names)}" for what, names in due.items())
+	    or "none" + ("" if os.geteuid() == 0 else " that this user can see"))
 
 
 def changelog_since(text, old):
@@ -9011,6 +9164,7 @@ def resume(be, opts):
 	conf = load_conf()
 	archive_settled(conf, [bare(n) for n, *_ in pending])
 	pending_notice(conf)
+	restart_notice()
 
 def backend_name(forced):
 	"""Which backend would be used, without constructing it.
