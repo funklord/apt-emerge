@@ -1,3 +1,16 @@
+apt-emerge (1.10) unstable; urgency=medium
+
+  * A merge outlives a closed terminal, and ^C stops between packages
+    instead of leaving one half configured.
+  * The dpkg backend upgrades from one Debian release to the next.
+  * The plan says which upgrades really end the desktop session, and knows
+    the other desktops in the archive.
+  * A merge ends with the packages' NEWS.Debian and with what still runs
+    the old version.
+  * A merge that does not fit on the disk stops before it starts.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Fri, 11 Dec 2026 03:13:42 +0100
+
 apt-emerge (1.02) unstable; urgency=medium
 
   * An upgrade touching a running Trinity desktop is marked as one.

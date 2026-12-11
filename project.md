@@ -1706,13 +1706,18 @@ that has been done, and the result is below.
 `--version` and `--info` give the version and a build id, git's own name
 for the file's content: `git log --oneline --find-object=<id>` names the
 commit, and nothing for a changed copy. Reported 2026-12-10, when a copy
-from August and that day's both said 1.0. **The version is the holder's to
-raise, and a build going onto a machine is no reason to** (holder,
-2026-12-10, after 1.1 was chosen without asking): it stands still
-until the program is mature, and the build id tells copies apart. The same
-version is installed by naming the file, with `--reinstall`. 1.02 follows
-1.1 because dpkg compares the parts as numbers, so it reads as 1.2; by the
-same reading 1.01 equals 1.1.
+from August and that day's both said 1.0. The id is worked out from the file
+as it runs and not written into it, so two copies of one commit are the same
+file.
+
+**Versions are 1.10, then 1.10-001 for a later build of it** (holder,
+2026-12-10; the rule is the guidelines' `build-and-commit.md`, *Version
+numbers*). Both move only when a changed program is to be installed on a
+machine, one step at a time, in `VERSION`, `APT_EMERGE_VERSION` and
+`debian/changelog`, and are committed before the package is built. They are
+decimals: 1.1 was 1.10, and the 1.02 that followed it for a day, by a first
+wording of the rule, was a step back that dpkg happened to take for a newer
+one. `make deb` removes the last version's packages from `build/deb`.
 
 ### What lintian said, the first time anyone looked
 
