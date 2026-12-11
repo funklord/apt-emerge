@@ -6509,6 +6509,17 @@ class AptBackend:
 		inst = installed_state()
 		iprov = DpkgBackend._inst_provides(inst)
 		index = _AptIndex()
+		native = native_arch("all")
+		atoms = [a.replace(f":{native}", "", 1) for a in atoms]
+		# The search knows one architecture. What is wanted of another goes to
+		# apt as it is, and the plan apt makes of it all is held to the same
+		# rule, see _simulate_keeping().
+		foreign = [a for a in atoms if ":" in atom_name(a)]
+		atoms = [a for a in atoms if a not in foreign]
+		if foreign and not atoms + members:
+			self._action = ["install", NO_UPGRADE_BY_SOURCE] + foreign
+			self._merges = []
+			return []
 		for atom in atoms:
 			if "/" in atom and atom_name(atom) != atom:
 				raise RuntimeError(
@@ -6527,7 +6538,8 @@ class AptBackend:
 			pins.append(f"{st['Package']}={st['Version']}")
 		# apt 2.6 and later also upgrade what is installed of the same source:
 		# libcc1-0 from the next release brought libgcc-s1 and libc6 along.
-		self._action = ["install", NO_UPGRADE_BY_SOURCE] + (pins or atoms)
+		self._action = (["install", NO_UPGRADE_BY_SOURCE] + (pins or atoms)
+		                + foreign)
 		self._merges = merges
 		return merges
 
@@ -6582,27 +6594,33 @@ class AptBackend:
 		                "pkgnames"] + [prefix] * bool(prefix)).stdout.split()
 
 	def _simulate_keeping(self, allow):
-		"""The simulation of a --no-dep-upgrade plan. apt adds what the
-		packages recommend at its newest, which the solver was not asked
-		about: less for git, from the next release, and a wall where there
-		was an answer. What is recommended gives way."""
-		try:
-			stdout, raw = self._simulate()
-			_wall_from_merges([(n, new, old) for n, new, old in raw], allow)
-			return stdout, raw
-		except (RuntimeError, NduWall) as e:
-			first = e
-		plain = self._action
-		self._action = [plain[0], "--no-install-recommends"] + plain[1:]
-		try:
-			stdout, raw = self._simulate()
-			_wall_from_merges([(n, new, old) for n, new, old in raw], allow)
-		except (RuntimeError, NduWall):
-			self._action = plain
-			raise first from None
-		einfo("Leaving out what these packages recommend: with it, installed "
-		      "ones would move.")
-		return stdout, raw
+		"""The simulation of a --no-dep-upgrade plan, with what apt adds to
+		it given way where that moves something: what the packages recommend,
+		at its newest, which the solver was not asked about -- less for git,
+		from the next release, and a wall where there was an answer. And for
+		a package of another architecture, which apt chooses itself, each
+		release the sources name in place of the newest."""
+		plain, first = self._action, None
+		ways = [()]
+		if any(":" in atom_name(a) for a in plain[1:] if a[:1] != "-"):
+			ways += [(f"-oAPT::Default-Release={release}",)
+			         for release in sorted(configured_releases())
+			         if not release.endswith("/")]
+		for way in ways:
+			for lean in ((), ("--no-install-recommends",)):
+				self._action = [plain[0], *lean, *way, *plain[1:]]
+				try:
+					stdout, raw = self._simulate()
+					_wall_from_merges(raw, allow)
+				except (RuntimeError, NduWall) as e:
+					first = first or e
+					continue
+				if lean:
+					einfo("Leaving out what these packages recommend: with "
+					      "it, installed ones would move.")
+				return stdout, raw
+		self._action = plain
+		raise first from None
 
 	def _simulate(self):
 		"""apt's own plan for self._action: `(stdout, [(name, new, old)])`,

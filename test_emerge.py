@@ -3684,6 +3684,60 @@ class TestNduSolveAgainstBruteForce(unittest.TestCase):
 		self.assertGreater(solved, 50, "the solve path was barely exercised")
 
 
+class TestNduForeignArchitecture(unittest.TestCase):
+	def test_another_architecture_is_left_to_apt(self):
+		""""there are no packages to satisfy wine32:i386", which there are."""
+		mod = load()
+		mod.installed_state = dict
+		mod._AptIndex = lambda: types.SimpleNamespace(
+		    preload=lambda names, met: None)
+		mod.ndu_search = lambda index, inst, iprov, worklist, *a: (
+		    [{"Package": n, "Version": "1"} for n in worklist], [])
+		be = mod.AptBackend()
+		for atoms, want in ((["wine32:i386"], ["wine32:i386"]),
+		                    (["nano:amd64", "wine32:i386"],
+		                     ["nano=1", "wine32:i386"])):
+			mod.native_arch = lambda default="": "amd64"
+			be._resolve_no_upgrade(atoms, [], False)
+			self.assertEqual(be._action[2:], want)
+
+
+class TestSimulateKeeping(unittest.TestCase):
+	"""What apt adds to a --no-dep-upgrade plan gives way, in order."""
+
+	def tried(self, action, good):
+		mod = load()
+		be = mod.AptBackend()
+		be._action, seen = ["install"] + action, []
+		mod.configured_releases = lambda: {"trixie", "bookworm"}
+		mod.einfo = lambda m: None
+
+		def simulate():
+			seen.append(be._action[1:-len(action)])
+			moves = [] if good(be._action) else [("libc6", "2", "1")]
+			return "", [("x", "1", None)] + moves
+		be._simulate = simulate
+		try:
+			be._simulate_keeping(set())
+		except mod.NduWall:
+			seen.append("wall")
+		return seen
+
+	LEAN = "--no-install-recommends"
+
+	def test_the_plan_as_it_is_then_without_recommends(self):
+		self.assertEqual(self.tried(["git=1"], lambda a: True), [[]])
+		self.assertEqual(self.tried(["git=1"], lambda a: self.LEAN in a),
+		                 [[], [self.LEAN]])
+		self.assertEqual(self.tried(["git=1"], lambda a: False),
+		                 [[], [self.LEAN], "wall"])
+
+	def test_another_architecture_release_by_release(self):
+		old = "-oAPT::Default-Release=bookworm"
+		self.assertEqual(self.tried(["wine32:i386"], lambda a: old in a),
+		                 [[], [self.LEAN], [old]])
+
+
 class TestNduAgainstBruteForce(unittest.TestCase):
 	"""Alternatives, provides by version, conflicts from either side and
 	installed packages, on graphs small enough to try every combination.
