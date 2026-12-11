@@ -6603,9 +6603,14 @@ class AptBackend:
 		plain, first = self._action, None
 		ways = [()]
 		if any(":" in atom_name(a) for a in plain[1:] if a[:1] != "-"):
-			ways += [(f"-oAPT::Default-Release={release}",)
-			         for release in sorted(configured_releases())
-			         if not release.endswith("/")]
+			# with its security and updates: named alone, a release is
+			# without them, and what is installed may well be from there
+			ways += [(f"-oAPT::Default-Release=/^{re.escape(release)}"
+			          f"(-security|-updates)?$/",)
+			         for release in sorted({
+			             re.sub(r"[-/](security|updates)$", "", r)
+			             for r in configured_releases()
+			             if not r.endswith(("/", "-backports"))})]
 		for way in ways:
 			for lean in ((), ("--no-install-recommends",)):
 				self._action = [plain[0], *lean, *way, *plain[1:]]

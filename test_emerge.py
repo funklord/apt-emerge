@@ -3709,7 +3709,8 @@ class TestSimulateKeeping(unittest.TestCase):
 		mod = load()
 		be = mod.AptBackend()
 		be._action, seen = ["install"] + action, []
-		mod.configured_releases = lambda: {"trixie", "bookworm"}
+		mod.configured_releases = lambda: {
+		    "trixie", "trixie-backports", "bookworm", "bookworm-security"}
 		mod.einfo = lambda m: None
 
 		def simulate():
@@ -3733,7 +3734,7 @@ class TestSimulateKeeping(unittest.TestCase):
 		                 [[], [self.LEAN], "wall"])
 
 	def test_another_architecture_release_by_release(self):
-		old = "-oAPT::Default-Release=bookworm"
+		old = "-oAPT::Default-Release=/^bookworm(-security|-updates)?$/"
 		self.assertEqual(self.tried(["wine32:i386"], lambda a: old in a),
 		                 [[], [self.LEAN], [old]])
 
