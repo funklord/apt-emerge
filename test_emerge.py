@@ -8494,6 +8494,52 @@ class TestStillRunningTheOldVersion(unittest.TestCase):
 		self.assertIn("reboot: init", out.getvalue())
 
 
+class TestNews(unittest.TestCase):
+	"""NEWS.Debian is where a package says an upgrade needs its admin."""
+
+	TEXT = ("foo (2.0-1) unstable; urgency=medium\n\n"
+	        "  The old option is gone.\n\n"
+	        " -- T <t@example.org>  Mon, 01 Jan 2024 00:00:00 +0000\n\n"
+	        "foo (1.0-1) unstable; urgency=low\n\n  Long ago.\n\n"
+	        " -- T <t@example.org>  Sat, 01 Jan 2000 00:00:00 +0000\n")
+
+	def setUp(self):
+		self.mod = load()
+		self.mod.DOC_DIR = self.doc = _scratch()
+
+	def news(self, name, data, suffix=""):
+		os.makedirs(os.path.join(self.doc, name))
+		with open(os.path.join(self.doc, name, "NEWS.Debian" + suffix),
+		          "wb") as f:
+			f.write(data)
+
+	def said(self, *merges):
+		with contextlib.redirect_stdout(io.StringIO()) as out:
+			self.mod.print_news([(*m, 0, "ebuild", "") for m in merges])
+		return out.getvalue()
+
+	def test_only_what_is_newer_than_the_old_version(self):
+		self.news("foo", gzip.compress(self.TEXT.encode()), ".gz")
+		out = self.said(("foo", "2.0-1", "1.5-1"))
+		self.assertIn("old option is gone", out)
+		self.assertNotIn("Long ago", out)
+		self.assertEqual(self.said(("foo", "2.1-1", "2.0-1")), "")
+
+	def test_the_same_text_is_told_once(self):
+		self.news("foo", self.TEXT.encode())
+		self.news("libfoo", self.TEXT.encode())
+		out = self.said(("foo", "2.0-1", "1.5-1"),
+		                ("libfoo:i386", "2.0-1", "1.5-1"))
+		self.assertEqual(out.count("option is gone"), 1)
+		self.assertIn("foo, libfoo:i386", out)
+
+	def test_a_new_install_or_a_damaged_file_says_nothing(self):
+		self.news("foo", self.TEXT.encode())
+		self.news("bad", gzip.compress(b"x" * 99)[:20], ".gz")
+		self.assertEqual(self.said(("foo", "2.0-1", None),
+		                           ("bad", "2", "1"), ("none", "2", "1")), "")
+
+
 class TestMergeAftermath(unittest.TestCase):
 	"""A merge that fails partway still installed something. Those packages'
     conffiles are settled on disk and have to become the new ancestor, and

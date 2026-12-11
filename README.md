@@ -42,9 +42,10 @@ How it differs from what you would otherwise use:
 - **needrestart** tells you after an upgrade what is still running old
   code, and offers to restart services. apt-emerge lists the services,
   programs and desktop parts and what restarts each, and restarts nothing;
-  it also tells you before, in the plan, which upgrades touch the code your running X or Wayland session has loaded -- and tells a Debian
-  rebuild apart from a new upstream version, and both from a package that
-  restarts the display manager and so ends the session.
+  it also tells you before, in the plan, which upgrades touch the code your
+  running X or Wayland session has loaded -- and tells a Debian rebuild apart
+  from a new upstream version, and both from a package that restarts the
+  display manager and so ends the session.
 - **dpkg alone**, on a machine without apt, installs a `.deb` you already
   have and resolves nothing. apt-emerge's dpkg backend reads your sources,
   fetches signed indexes and checks them with `gpgv`, resolves dependencies
@@ -229,6 +230,11 @@ rebuild, marked `(session rebuild)`, nor a new upstream version, marked
 `(session)`, closes anything; after the second you are told to log out soon.
 A package whose own script restarts the display manager, as `slim`'s does, is
 marked `(ends session)`: that one closes everything you have open.
+
+**It passes on what the maintainers wanted you to know.** Debian packages
+carry notes on changes that may need you to act -- an option gone, a default
+turned round -- in `NEWS.Debian`, which apt shows only with `apt-listchanges`
+installed. A merge ends with the entries newer than the version you had.
 
 **It says what an upgrade has not reached yet.** A process goes on with the
 files it started with, so a fixed library protects nothing until what uses it

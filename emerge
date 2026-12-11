@@ -120,6 +120,7 @@ DISTFILES = "/var/cache/emerge-dpkg/distfiles"
 BINPKGS   = "/var/cache/emerge-dpkg/binpkgs"      # PKGDIR for -b/-B products
 STATUS    = "/var/lib/dpkg/status"
 DPKG_INFO = "/var/lib/dpkg/info"
+DOC_DIR   = "/usr/share/doc"
 APT_LISTS = "/var/lib/apt/lists"                  # its age is --sync's
 APT_ARCHIVES = "/var/cache/apt/archives"
 # Where -b/-B unpack and build. Portage's own name for it, and a constant for
@@ -3356,8 +3357,8 @@ def outdated_processes():
 		except OSError:
 			return None
 	out, ours, replaced = [], namespace("self"), {}
-	for pid in sorted((d for d in os.listdir("/proc") if d.isdigit()),
-	                  key=int):
+	for pid in sorted((d for d in os.listdir("/proc") if d.isdigit()
+	                   and int(d) != os.getpid()), key=int):
 		paths = set(_REPLACED.findall(_proc_text(pid, "maps")))
 		for path in paths - set(replaced):
 			replaced[path] = os.path.exists(path)
@@ -5288,10 +5289,10 @@ class DpkgBackend:
 			efail(BOLD(str(e))); sys.exit(1)
 		if opts["fetchonly"]:
 			einfo("Fetch complete."); return
-		self._install(debs, opts)
+		self._install(merges, debs, opts)
 
 	@uninterrupted()
-	def _install(self, debs, opts):
+	def _install(self, merges, debs, opts):
 		conf = load_conf()
 		print()
 		total = len(self._plan)
@@ -5364,6 +5365,7 @@ class DpkgBackend:
 			      f"({WORLD})")
 		print(f"{ARROW} {BGREEN('Auto-cleaning packages...')}\n")
 		einfo("GNU info directory index is up-to-date.")
+		print_news(merges)
 		pending_notice(conf)
 		restart_notice()
 
@@ -5935,6 +5937,8 @@ class AptBackend:
 		# dpkg parked has to be announced. A partial install is exactly when
 		# you need to be told there are config files waiting.
 		archive_settled(conf, [bare(m[0]) for m in merges])
+		if rc == 0:
+			print_news(merges)
 		pending_notice(conf)
 		restart_notice()
 		if rc != 0 and _shield.asked:
@@ -9012,6 +9016,31 @@ def print_changelogs(be, merges):
 			continue
 		print(changelog_since(r.stdout, old)
 		      or "no entry: the same source, rebuilt")
+
+def news_since(name, old):
+	"""The entries of an installed package's NEWS.Debian newer than `old`."""
+	for path, opener in ((f"{DOC_DIR}/{name}/NEWS.Debian.gz", gzip.open),
+	                     (f"{DOC_DIR}/{name}/NEWS.Debian", open)):
+		try:
+			with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+				return changelog_since(f.read(), old)
+		except (OSError, EOFError, zlib.error):
+			pass
+	return ""
+
+def print_news(merges):
+	"""What the upgraded packages' maintainers wrote for whoever upgrades
+    them, as Portage ends a merge with its elog messages. Once per text:
+    a source's binaries often carry the same one."""
+	told = {}
+	for name, new, old, *_ in merges:
+		if old and vercmp(new, old) > 0:
+			text = news_since(bare(name), old)
+			if text:
+				told.setdefault(text, []).append(name)
+	for text, names in told.items():
+		print(f"\n{GREEN('*')} Messages for {BGREEN(', '.join(names))}:\n")
+		print(text)
 
 def configure_packages(names, pretend):
 	"""--config: the step a package offers for after its installation, which

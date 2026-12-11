@@ -572,6 +572,11 @@ executable; a user's program; the session; or a reboot, for init, dbus,
 logind, getty, the display manager and a newer kernel. It restarts nothing:
 the same scan is what a person needs to choose the moment.
 
+**NEWS.Debian ends a merge too**, the entries newer than the version replaced
+and once per text, from `/usr/share/doc`: Portage's elog. After the merge and
+not before it, since the text is inside the packages; apt-listchanges opens
+them from an apt hook, which the dpkg backend has no counterpart to.
+
 **Measured cost:** ~120ms once on this desktop (dominated by the single
 `dpkg-query -S`), ~2ms and empty on headless. Cached to 0ms after. Independent
 of package count → cheap enough that it runs on **every** `-a/-p/-v` merge list,
