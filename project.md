@@ -1210,6 +1210,21 @@ truncated its fixture at a fixed 120 bytes, and this index compresses to 88
   `.tmp` beside somebody's config in `/etc` says nothing about whose it is.
 - `--with` allow-set is per-invocation, never persisted.
 
+**A merge outlives its terminal, and ^C waits for a safe point** (2026-12-11).
+Reproduced on both backends with a slow postinst: closing the terminal, or
+one ^C, killed emerge at once and left the package `iF`, half configured --
+on apt because its output goes through our pipe, which went with us, and on
+dpkg because the signal reaches dpkg itself. `outlive_reader()` now takes
+SIGHUP, and a terminal that answers EIO, as it already took a closed pipe.
+`uninterrupted()` runs apt and dpkg in a session of their own, where the
+terminal's signals do not reach, and holds SIGINT and SIGTERM: apt-get is
+passed SIGINT, which stops a download at once and dpkg after the packages in
+hand, and our own dpkg loop stops between packages with what is unpacked
+configured. Either way the exit is 130 and says what was not done. apt
+itself exits 0 after such a stop, so the plan is compared with what is
+installed. Rejected: `SIG_IGN`, which every daemon a postinst starts would
+inherit. Source builds are still interrupted at once, being safe to kill.
+
 **Two runs at once: the world file is locked now.** `merge`, `unmerge` and
 `--deselect` are all read-modify-write against it, so two concurrent runs
 each read it, each changed their copy and each wrote it back — one set of

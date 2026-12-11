@@ -35,6 +35,7 @@ import pty
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -5083,6 +5084,25 @@ class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 		                       "unpack:a.deb", "configure"],
 		                 f"got {verbs}")
 
+	def test_an_interrupted_merge_stops_between_packages(self):
+		"""What is unpacked is configured, what is not yet is left alone."""
+		plain = self.mod.capture
+		self.mod.eblock = lambda m: self.said.append(m)
+		self.said = []
+
+		def capture(cmd, env=None):
+			if "--unpack" in cmd:
+				self.mod._shield.asked = True
+			return plain(cmd, env)
+		self.mod.capture = capture
+		with self.assertRaises(SystemExit) as stop:
+			self.run_merge([{"Package": "a", "Version": "1"},
+			                {"Package": "libb", "Version": "1"}])
+		self.assertEqual(stop.exception.code, 130)
+		self.assertEqual([c[-1] for c in self.dpkg_calls()],
+		                 ["/d/libb.deb", "-a"])
+		self.assertIn("1 of 2 package(s) not installed", self.said[0])
+
 	def test_an_ordinary_plan_does_not_pay_for_extra_configures(self):
 		"""Pre-Depends is rare; a plan without one must still be a single
         configure pass at the end."""
@@ -8310,6 +8330,67 @@ class TestParsedOutputIsNotTranslated(unittest.TestCase):
 			self.assertEqual(env.get("DEBIAN_FRONTEND"), "noninteractive")
 
 
+class TestUninterrupted(unittest.TestCase):
+	"""^C or a closed terminal in the middle of a postinst killed dpkg and
+	left the package half configured. Real signals and real children."""
+
+	def setUp(self):
+		self.mod = load()
+		self.dir = _scratch()
+		os.makedirs(self.dir)
+		said = os.open(os.devnull, os.O_WRONLY)
+		real = self.mod.os.write
+		patch = mock.patch.object(
+		    self.mod.os, "write",
+		    lambda fd, b: real(said if fd == 2 else fd, b))
+		patch.start()
+		self.addCleanup(os.close, said)
+		self.addCleanup(patch.stop)
+
+	def script(self, name, body):
+		path = os.path.join(self.dir, name)
+		with open(path, "w") as f:
+			f.write("#!/bin/sh\n" + body)
+		os.chmod(path, 0o755)
+		return path
+
+	def test_a_child_is_out_of_the_terminals_reach_and_finishes(self):
+		done = os.path.join(self.dir, "done")
+		cmd = ["sh", "-c", f"kill -INT {os.getpid()}; sleep .2; "
+		                   f"ps -o sid= -p $$; touch {done}"]
+		with self.mod.uninterrupted() as shield:
+			r = self.mod.capture(cmd)
+		self.assertTrue(shield.asked)
+		self.assertEqual(r.returncode, 0)
+		self.assertTrue(os.path.exists(done))
+		self.assertNotEqual(int(r.stdout), os.getsid(0))
+
+	def test_apt_is_passed_the_interrupt(self):
+		"""It stops a download at once, which waiting for it would not."""
+		self.script("apt-get", "trap 'exit 7' INT\n"
+		            f"kill -TERM {os.getpid()}\n"
+		            "for i in 1 2 3 4 5 6 7 8 9; do sleep .5; done\n")
+		path = f"{self.dir}:{os.environ['PATH']}"
+		with mock.patch.dict(os.environ, {"PATH": path}), \
+		     self.mod.uninterrupted():
+			r = self.mod.capture(["apt-get", "install", "x"])
+		self.assertEqual(r.returncode, 7)
+
+	def test_the_interrupt_is_raised_afterwards_where_asked(self):
+		with self.assertRaises(KeyboardInterrupt):
+			with self.mod.uninterrupted(then_stop=True):
+				os.kill(os.getpid(), signal.SIGINT)
+				time.sleep(.05)
+
+	def test_the_handlers_are_put_back(self):
+		before = [signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM)]
+		with self.mod.uninterrupted():
+			self.assertNotEqual(signal.getsignal(signal.SIGINT), before[0])
+		self.assertEqual(before, [signal.getsignal(n) for n in
+		                          (signal.SIGINT, signal.SIGTERM)])
+		self.assertIsNone(self.mod._shield)
+
+
 class TestMergeAftermath(unittest.TestCase):
 	"""A merge that fails partway still installed something. Those packages'
     conffiles are settled on disk and have to become the new ancestor, and
@@ -8387,6 +8468,36 @@ class TestMergeAftermath(unittest.TestCase):
 	def test_failure_is_still_reported(self):
 		out = self.run_merge(100)
 		self.assertIn("emerge failed", out)
+
+	def test_stopping_half_way_is_not_a_success(self):
+		"""apt exits 0 when ^C made it leave packages out."""
+		self.be._installed_version = lambda name: None
+
+		def interrupted(proc, handler):
+			self.mod._shield.asked = True
+			return 0
+		self.mod.stream_apt = interrupted
+		with self.assertRaises(SystemExit) as stop, \
+		     contextlib.redirect_stdout(io.StringIO()), \
+		     contextlib.redirect_stderr(io.StringIO()) as err:
+			self.mod.subprocess = types.SimpleNamespace(
+			    Popen=lambda *a, **k: None, PIPE=None, STDOUT=None)
+			self.be._install([("foo", "1.0", None, 0, "ebuild", "")],
+			                 {"oneshot": False}, {})
+		self.assertEqual(stop.exception.code, 130)
+		self.assertIn("Interrupted", err.getvalue())
+		self.assertEqual(self.archived, [["foo"]])
+
+	def test_a_local_deb_is_marked_by_its_package(self):
+		"""`emerge -1 ./foo.deb` handed apt-mark the path, which it refused,
+		so the package stayed in @world."""
+		self.be._action = ["install", "/d/foo_1.deb"]
+		self.be._atoms = ["/d/foo_1.deb"]
+		self.mod.capture = lambda cmd, env=None: (
+		    self.marked.append(cmd), types.SimpleNamespace(
+		        stdout="foo\n", stderr="", returncode=0))[1]
+		self.run_merge(0, {"fetchonly": False, "oneshot": True})
+		self.assertIn(["apt-mark", "auto", "foo"], self.marked)
 
 	def test_without_oneshot_it_reports_recording(self):
 		out = self.run_merge(0)

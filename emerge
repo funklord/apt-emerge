@@ -76,6 +76,7 @@ import base64
 import contextlib
 import difflib
 import email.utils
+import errno
 import fcntl
 import fnmatch
 import functools
@@ -90,6 +91,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import urllib.error
 import urllib.request
 import weakref
@@ -270,7 +272,10 @@ class _OutlivesReader:
 	def _quietly(self, call, *args):
 		try:
 			call(*args)
-		except BrokenPipeError:
+		except OSError as e:
+			# EIO is the terminal having closed
+			if e.errno not in (errno.EPIPE, errno.EIO):
+				raise
 			# the descriptor itself, so a child that inherits it carries on
 			null = os.open(os.devnull, os.O_WRONLY)
 			os.dup2(null, self._stream.fileno())
@@ -291,11 +296,16 @@ def outlive_reader():
     why SIGPIPE has its default action (see the end of this file). Changing
     the system is different: quitting `emerge -u @world | less` killed
     emerge with dpkg half way through, its marks unset and parked config
-    files unannounced. need_root() calls this, since everything that changes
-    the system starts there."""
+    files unannounced. So did closing the terminal, or losing the ssh
+    connection, by SIGHUP. need_root() calls this, since everything that
+    changes the system starts there."""
 	import signal
 	try:
 		signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+		if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
+			# a handler, not SIG_IGN: that one a daemon started by some
+			# postinst would inherit, and many reload on SIGHUP
+			signal.signal(signal.SIGHUP, lambda *_: None)
 	except (AttributeError, ValueError):
 		pass
 	if not isinstance(sys.stdout, _OutlivesReader):
@@ -303,8 +313,71 @@ def outlive_reader():
 		sys.stderr = _OutlivesReader(sys.stderr)
 
 
+_shield = None                       # the uninterrupted() in force, if any
+
+@contextlib.contextmanager
+def uninterrupted(then_stop=False):
+	"""While apt or dpkg is at work, ^C and SIGTERM wait for a safe point.
+
+    A terminal sends ^C to everything in it, so it used to kill dpkg and the
+    maintainer script it was running, and emerge with them: the package was
+    left half configured. What runs under this is a session of its own,
+    which the terminal's signals do not reach. apt-get is passed the
+    interrupt, and knows what to do with it: it stops a download at once, and
+    dpkg when the packages in hand are done. A dpkg run of our own is left to
+    finish, and the caller reads `asked` before starting the next one; with
+    `then_stop` the interrupt is raised once the work is done."""
+	global _shield
+	import signal
+	mine = types.SimpleNamespace(asked=False, apt=None)
+
+	def on_signal(_num, _frame):
+		if not mine.asked:
+			# os.write: print() is not reentrant, and may be what we are in
+			with contextlib.suppress(OSError):
+				os.write(2, b"\n * Interrupted: stopping as soon as the "
+				            b"packages in hand are done.\n")
+		mine.asked = True
+		if mine.apt is not None and mine.apt.returncode is None:
+			with contextlib.suppress(OSError):
+				os.kill(mine.apt.pid, signal.SIGINT)
+
+	before, outer = {}, _shield
+	for num in (signal.SIGINT, signal.SIGTERM, signal.SIGQUIT):
+		try:
+			before[num] = signal.signal(num, on_signal)
+		except ValueError:
+			pass                         # not the main thread
+	_shield = mine
+	try:
+		yield mine
+	finally:
+		_shield = outer
+		for num, old in before.items():
+			signal.signal(num, signal.SIG_DFL if old is None else old)
+	if then_stop and mine.asked:
+		raise KeyboardInterrupt
+
+def start(cmd, **kw):
+	"""subprocess.Popen, out of the terminal's reach under uninterrupted()."""
+	if _shield is None:
+		return subprocess.Popen(cmd, **kw)
+	proc = subprocess.Popen(cmd, start_new_session=True, **kw)
+	if cmd[0] == "apt-get":
+		_shield.apt = proc
+		if _shield.asked:
+			# it came before there was anybody to pass it to
+			proc.send_signal(2)             # SIGINT
+	return proc
+
 def run(cmd, **kw):
-	return subprocess.run(cmd, text=True, **kw)
+	if _shield is None:
+		return subprocess.run(cmd, text=True, **kw)
+	if kw.pop("capture_output", False):
+		kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	with start(cmd, text=True, **kw) as proc:
+		out, err = proc.communicate()
+	return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 def capture(cmd, env=None):
 	# `is not None` rather than a truthiness test: an empty dict is a real
@@ -3455,7 +3528,7 @@ def ask_continue(verb="merge"):
 	try:
 		ans = input(f"\nWould you like to {verb} these packages? "
 		            f"[{GREEN('Yes')}/{RED('No')}] ")
-	except (EOFError, KeyboardInterrupt):
+	except (EOFError, KeyboardInterrupt, OSError):
 		print(); return False
 	return ans.strip().lower() in ("", "y", "yes")
 
@@ -3463,7 +3536,7 @@ def ask_yesno(prompt):
 	"""Yes/No prompt defaulting to No (used for risky confirmations)."""
 	try:
 		ans = input(f"{prompt} [{RED('yes')}/{GREEN('No')}] ")
-	except (EOFError, KeyboardInterrupt):
+	except (EOFError, KeyboardInterrupt, OSError):
 		print(); return False
 	return ans.strip().lower() in ("y", "yes")
 
@@ -4986,11 +5059,15 @@ class DpkgBackend:
 			efail(BOLD(str(e))); sys.exit(1)
 		if opts["fetchonly"]:
 			einfo("Fetch complete."); return
+		self._install(debs, opts)
+
+	@uninterrupted()
+	def _install(self, debs, opts):
 		conf = load_conf()
 		print()
 		total = len(self._plan)
 
-		def abort(msg):
+		def abort(msg, status=1):
 			"""Bail out, but not before recording the state of whatever did
             get installed and announcing any config files dpkg parked."""
 			archive_settled(conf, [st["Package"] for st in self._plan])
@@ -5005,7 +5082,7 @@ class DpkgBackend:
 					self._write_world(self._read_world() | atoms)
 			eblock(msg + resume_hint())
 			pending_notice(conf)
-			sys.exit(1)
+			sys.exit(status)
 
 		# deps were appended after their dependents, so reversing the plan
 		# gives install order: dependencies first, targets last
@@ -5022,7 +5099,6 @@ class DpkgBackend:
 
 		for i, (st, deb) in enumerate(seq, 1):
 			pv = f"{st['Package']}-{st['Version']}"
-			print(f"{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
 			# dpkg refuses to unpack a package whose Pre-Depends is merely
 			# unpacked -- it must be *configured* first -- so deferring every
 			# configure to the end fails outright the moment a plan contains
@@ -5032,6 +5108,11 @@ class DpkgBackend:
 			# that this costs nothing on an ordinary merge.
 			if staged and st.get("Pre-Depends"):
 				configure_all(f"configure phase failed before {pv}")
+			if _shield.asked:
+				configure_all("Interrupted, and the configure phase failed")
+				abort(f"Interrupted; {total - i + 1} of {total} package(s) "
+				      f"not installed.", 130)
+			print(f"{ARROW} Emerging ({i} of {total}) {BGREEN(pv)}")
 			r = capture(["dpkg", "--force-confold", "--force-confdef",
 			             "--unpack", "--auto-deconfigure", deb],
 			            env=dpkg_env())
@@ -5120,6 +5201,7 @@ class DpkgBackend:
 		keep = self._dep_closure(inst, seed)
 		return [(v, inst[v]["Version"]) for v in sorted(set(inst) - keep)]
 
+	@uninterrupted()
 	def unmerge(self, removals):
 		need_root()
 		if not removals:
@@ -5568,6 +5650,10 @@ class AptBackend:
 			if rc == 0:
 				einfo("Fetch complete.")
 			sys.exit(rc)
+		self._install(merges, opts, conf)
+
+	@uninterrupted()
+	def _install(self, merges, opts, conf):
 		total = len(merges)
 		order = {m[0]: i + 1 for i, m in enumerate(merges)}
 		vers  = {m[0]: m[1] for m in merges}
@@ -5575,7 +5661,7 @@ class AptBackend:
 		# install as manual, so afterwards there is no way to tell which of
 		# them were already in @world beforehand
 		was_manual = self._manual_set()
-		proc = subprocess.Popen(
+		proc = start(
 		    ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0",
 		     "-o", "Dpkg::Options::=--force-confold",
 		     "-o", "Dpkg::Options::=--force-confdef"] + self._action,
@@ -5602,6 +5688,9 @@ class AptBackend:
 
 		rc = stream_apt(proc, translate)
 		print()
+		if rc == 0 and _shield.asked and any(
+		    self._installed_version(m[0]) != m[1] for m in merges):
+			rc = 130                 # apt calls stopping half way a success
 		if rc == 0:
 			self._apply_marks(was_manual, opts["oneshot"])
 			print(f"{ARROW} {BGREEN('Auto-cleaning packages...')}\n")
@@ -5617,6 +5706,10 @@ class AptBackend:
 		# you need to be told there are config files waiting.
 		archive_settled(conf, [bare(m[0]) for m in merges])
 		pending_notice(conf)
+		if rc != 0 and _shield.asked:
+			eblock("Interrupted; what was not installed yet is as it was."
+			       + resume_hint())
+			sys.exit(130)
 		if rc != 0:
 			eblock("emerge failed; see output above." + resume_hint())
 			sys.exit(rc)
@@ -5720,6 +5813,7 @@ class AptBackend:
 		self._depclean = True
 		return removals
 
+	@uninterrupted()
 	def unmerge(self, removals):
 		need_root()
 		verb = (["autoremove"] + ["--purge"] * self.purge
@@ -5728,9 +5822,8 @@ class AptBackend:
 		        + [p for p, _ in removals])
 		cmd = ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0"] + verb
 		total = len(removals)
-		proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-		                        stderr=subprocess.STDOUT,
-		                        env=parse_env(**NONINTERACTIVE))
+		proc = start(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+		             env=parse_env(**NONINTERACTIVE))
 		seen = [0]
 
 		def translate(line):
@@ -6018,10 +6111,11 @@ class AptBackend:
 			    (n, v) for n, v in
 			    apt_removals(sim.stdout, self._installed_version)
 			    if n not in self.agreed], opts)
-		r = capture(["apt-get", "-y",
-		             "-o", "Dpkg::Options::=--force-confold",
-		             "-o", "Dpkg::Options::=--force-confdef", *args],
-		            env=dpkg_env())
+		with uninterrupted(then_stop=True):
+			r = capture(["apt-get", "-y",
+			             "-o", "Dpkg::Options::=--force-confold",
+			             "-o", "Dpkg::Options::=--force-confdef", *args],
+			            env=dpkg_env())
 		if r.returncode != 0:
 			etool(r.stderr)
 			efail(failure)
@@ -6531,8 +6625,17 @@ class AptBackend:
         apt marks every one of them manually installed, which is precisely
         what @selected is on this backend, so these are the names whose marks
         may need correcting afterwards."""
-		return [atom_name(a) for a in (self._action or [])[1:]
+		return [self._package_named(a) for a in (self._action or [])[1:]
 		        if not a.startswith("-") and a not in self._kept_out]
+
+	@staticmethod
+	def _package_named(atom):
+		"""The package an argument stands for: a .deb's is inside it, and
+		apt-mark knows nothing of files."""
+		if not atom.endswith(".deb"):
+			return atom_name(atom)
+		out = capture(["dpkg-deb", "-f", atom, "Package"]).stdout.strip()
+		return out or atom
 
 	def _apply_marks(self, before, oneshot, named=None):
 		"""Correct apt's manual-install marks after a merge.
@@ -6552,7 +6655,7 @@ class AptBackend:
         removing an entry that was in world before we started."""
 		# By name: `sl=5.02-1` compared whole never matched the `sl` apt was
 		# told about, so an exact version was marked auto and cleaned away.
-		typed = {atom_name(a) for a in getattr(self, "_atoms", [])}
+		typed = {self._package_named(a) for a in getattr(self, "_atoms", [])}
 		atoms = [a for a in typed if a not in before]
 		keep = set() if oneshot else typed
 		names = self._named_packages() if named is None else list(named)
@@ -7922,7 +8025,7 @@ def dispatch_conf(opts):
 			print("\n".join(opts_txt))
 			try:
 				choice = input("Action: ").strip().lower()
-			except (EOFError, KeyboardInterrupt):
+			except (EOFError, KeyboardInterrupt, OSError):
 				print(); choice = "q"
 
 			if choice == "1":
@@ -8807,8 +8910,9 @@ def resume(be, opts):
 	need_root()
 	# First, and allowed to fail: apt will not start at all after a dpkg
 	# that was killed, and cannot be blamed on a dependency still missing.
-	r = capture(["dpkg", "--force-confold", "--force-confdef",
-	             "--configure", "-a"], env=dpkg_env())
+	with uninterrupted(then_stop=True):
+		r = capture(["dpkg", "--force-confold", "--force-confdef",
+		             "--configure", "-a"], env=dpkg_env())
 	if merges or be.removals:
 		be.merge(merges, [], dict(opts, oneshot=True, fetchonly=False))
 	left = unfinished_packages()
