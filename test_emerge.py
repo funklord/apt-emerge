@@ -10371,6 +10371,56 @@ class TestVerifier(unittest.TestCase):
 		self.assertTrue(v.wanted)
 
 
+class TestSourceUris(unittest.TestCase):
+	"""Debian's arm64 cloud image names its archive through mirror+file:.
+	Nothing could be fetched, and --sync said it had completed."""
+
+	def setUp(self):
+		self.mod = load()
+		self.said = []
+		self.mod.eerror = self.mod.ewarn = self.said.append
+
+	def listing(self, text):
+		os.makedirs(self.mod.LIB_DIR, exist_ok=True)
+		path = os.path.join(self.mod.LIB_DIR, "mirrors.list")
+		with open(path, "w") as f:
+			f.write(text)
+		return path
+
+	def test_a_mirror_list_gives_its_first(self):
+		path = self.listing("# ours\nhttps://a/debian/\nhttps://b/debian\n")
+		for uri in (f"mirror+file:{path}", f"mirror+file://{path}"):
+			self.assertEqual(self.mod.plain_uri(uri), "https://a/debian")
+
+	def test_or_the_one_it_ranks_first(self):
+		path = self.listing("http://a/d\tpriority:2\nhttp://b/d priority:1\n"
+		                    "http://c/d\n")
+		self.assertEqual(self.mod.plain_uri(f"mirror+file:{path}"),
+		                 "http://b/d")
+
+	def test_other_spellings(self):
+		for uri, want in (("http://d/debian/", "http://d/debian"),
+		                  ("file:/usb", "file:///usb"),
+		                  ("copy:/usb/", "file:///usb"),
+		                  ("file:///usb", "file:///usb")):
+			self.assertEqual(self.mod.plain_uri(uri), want)
+
+	def test_a_list_that_is_not_there_is_said(self):
+		self.assertEqual(self.mod.plain_uri("mirror+file:/no/such"),
+		                 "mirror+file:///no/such")
+		self.assertIn("cannot read the mirror list", self.said[0])
+
+	def test_a_sync_that_fetched_nothing_is_no_success(self):
+		self.mod.need_root = lambda: None
+		self.mod.read_sources = lambda: [
+		    ("file:///no/such/archive", "trixie", ["main"], None)]
+		with contextlib.redirect_stdout(io.StringIO()), \
+		     self.assertRaises(SystemExit) as stop:
+			self.mod.DpkgBackend(pretend=True).sync(verify=False)
+		self.assertEqual(stop.exception.code, 1)
+		self.assertIn("/no/such/archive trixie/main", self.said[-1])
+
+
 class TestReadSourcesSignedBy(unittest.TestCase):
 	"""read_sources reads fixed paths under /etc/apt, so this fakes that
     corner of the filesystem rather than touching the real one."""

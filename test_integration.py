@@ -1504,7 +1504,9 @@ class AptlessHttpEndToEnd(Narrated):
 	def test_a_repository_that_serves_nothing_is_reported(self):
 		"""404 on every candidate. The sync must say so rather than write an
 		empty index and let the resolver blame the user's atom."""
-		self.m.main(["--sync"])
+		with self.assertRaises(SystemExit) as stop:
+			self.m.main(["--sync"])
+		self.assertEqual(stop.exception.code, 1)
 		self.assertFalse(os.listdir(self.m.TREE_DIR))
 
 	# -- the whole CLI path ------------------------------------------------

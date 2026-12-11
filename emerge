@@ -3172,7 +3172,10 @@ def ndu_solve(index, inst, iprov, worklist, atoms, update, allow=None,
 		), saw_alternatives and not hopeless) from None
 
 	if hopeless:
+		at_fault = plan_faults(eff_inst, [st for st in chosen.values()
+		                                  if "_installed" not in st])
 		raise _tag(RuntimeError(
+		    "\n".join(dict.fromkeys(text for _, text in at_fault)) or
 		    f"--no-dep-upgrade: {', '.join(hopeless)} cannot go in beside "
 		    f"what is installed"), False)
 
@@ -4263,6 +4266,34 @@ def native_arch(default="unknown"):
 	out = capture(["dpkg", "--print-architecture"], env=parse_env()).stdout
 	return out.strip() or default
 
+@functools.lru_cache(maxsize=None)
+def plain_uri(uri):
+	"""A source's URI as something fetch() can open. `mirror+file:/list`, as
+    Debian's own cloud images have it, and `mirror+http://` name a list of
+    mirrors: the first of it, or of the lowest `priority:`. apt's `copy:` is
+    a file, and it takes one slash after `file:` too."""
+	uri = re.sub(r"^(mirror\+)?(?:file|copy):/+", r"\1file:///", uri.rstrip("/"))
+	if not uri.startswith("mirror"):
+		return uri
+	listing = re.sub(r"^mirror(\+|(?=:))", "", uri)
+	try:
+		text = fetch("http" + listing if listing.startswith(":") else listing,
+		             timeout=30, limit=1 << 20).decode("utf-8", "replace")
+	except (OSError, ValueError, RuntimeError) as e:
+		ewarn(f"cannot read the mirror list {uri}: {e}")
+		return uri
+	mirrors = []
+	for line in text.splitlines():
+		parts = line.split()
+		if parts and not parts[0].startswith("#"):
+			rank = [int(p[9:]) for p in parts[1:]
+			        if re.fullmatch(r"priority:\d+", p)]
+			mirrors.append((min(rank, default=1 << 30), parts[0]))
+	if not mirrors:
+		ewarn(f"the mirror list {uri} is empty")
+		return uri
+	return plain_uri(min(mirrors, key=lambda m: m[0])[1])
+
 def read_sources():
 	"""Return [(base_url, suite, [components], signed_by)]. A suite ending in
     '/' is a flat repository. `signed_by` is the keyring path (or inline key
@@ -4281,7 +4312,7 @@ def read_sources():
 		line = re.sub(r"\[.*?\]", "", line)
 		parts = line.split()
 		if len(parts) >= 3 and parts[0] == "deb":
-			entries.append((parts[1].rstrip("/"), parts[2],
+			entries.append((plain_uri(parts[1]), parts[2],
 			                parts[3:] or ["main"], signed_by))
 	files = ["/etc/apt/sources.list"]
 	d = "/etc/apt/sources.list.d"
@@ -4301,12 +4332,12 @@ def read_sources():
 				# to touch.
 				if st.get("Enabled", "yes").strip().lower() in ("no", "false"):
 					continue
-				if "deb" not in st.get("Types", ""):
+				if "deb" not in st.get("Types", "").split():
 					continue
 				signed_by = st.get("Signed-By", "").strip() or None
 				for uri in st.get("URIs", "").split():
 					for suite in st.get("Suites", "").split():
-						entries.append((uri.rstrip("/"), suite,
+						entries.append((plain_uri(uri), suite,
 						                st.get("Components", "main").split(),
 						                signed_by))
 		elif path.endswith((".list", "sources.list")):
@@ -5178,6 +5209,7 @@ class DpkgBackend:
 		einfo(f"Syncing {len(sources)} repository entries...")
 		verifier = Verifier(verify)
 		ok = signed = 0
+		failed = []
 		for base, suite, comps, signed_by in sources:
 			flat = suite.endswith("/")
 			for comp in comps:
@@ -5206,16 +5238,21 @@ class DpkgBackend:
 						pass
 				print(f"{ARROW} Fetching {BLUE(f'{base} {suite}/{comp}')} ...",
 				      end=" ", flush=True)
-				data = None
-				used_ext = ""
+				data, why = None, "no index in a form this can read"
 				this_signed = False
 				exts = [".gz", ""]
 				if lzma:
 					exts.insert(0, ".xz")
+				listed = release_hashes(release) if release else {}
+				if listed and not any(relbase + x in listed
+				                      for x in (".xz", ".gz", "")):
+					print(YELLOW(f"has nothing for {a}"))
+					continue
 				for ext in exts:
 					try:
 						raw = fetch(stem + ext, limit=MAX_INDEX_BYTES)
-					except Exception:
+					except Exception as e:
+						why = str(e)
 						continue
 					# Check the hash BEFORE unpacking. Release records the
 					# hash of the file as transferred, so the check is on
@@ -5233,7 +5270,8 @@ class DpkgBackend:
 						sys.exit(1)
 					try:
 						data = decompress_bounded(raw, ext)
-					except RuntimeError:
+					except RuntimeError as e:
+						why = str(e)
 						# This one format did not unpack -- wrong extension
 						# for what the mirror served, or a corrupt file --
 						# so try the next. RuntimeError specifically, not
@@ -5244,7 +5282,7 @@ class DpkgBackend:
 						# fall through to a lesser index.
 						data = None
 						continue
-					used_ext, this_signed = ext, signed_now
+					this_signed = signed_now
 					signed += this_signed
 					break
 				if data is None and flat and base.startswith("file://"):
@@ -5255,6 +5293,7 @@ class DpkgBackend:
 						      f" ({data.count(b'Package:')} debs scanned)")
 				if data is None:
 					print(RED("failed"))
+					failed.append(f"{base} {suite}/{comp}: {why}")
 					continue
 				else:
 					if not (flat and base.startswith("file://")
@@ -5284,6 +5323,12 @@ class DpkgBackend:
 				tail = " (see warnings above)" if verifier.had_warnings else ""
 				ewarn(f"{signed} of {ok} indexes were signature-verified; "
 				      f"the rest could not be checked{tail}.")
+		if failed:
+			eerror(f"{len(failed)} could not be fetched; what was here of "
+			       f"them is as old as it was:")
+			for line in failed:
+				eerror(f"  {line}")
+			sys.exit(1)
 		einfo("In post-sync... " + GREEN("done!"))
 
 	# -- index --------------------------------------------------------------
