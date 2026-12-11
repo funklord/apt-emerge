@@ -2903,9 +2903,10 @@ is. `installed_state()` leaves out a half configured package, so after a kill
 half way to trixie openssh-server counted as absent, stayed broken at the old
 version, and `-uD @world` found nothing to do. `stuck_packages()` picks those
 dpkg cannot configure as things are, and they join the worklist of any merge,
-`--resume` included; the others count as installed. Ten interruptions and
-kills at random points in three containers, going on with the same command or
-`--resume`, each ended at 13.8 with `apt-get check` silent.
+`--resume` included; the others count as installed. Killed after each of
+145 consecutive dpkg calls of a bookworm to trixie upgrade, and gone on from
+with the same command or `--resume`, every run ended at 13.8 with `apt-get
+check` silent.
 
 ### --no-dep-upgrade against two real releases (2026-12-11)
 
