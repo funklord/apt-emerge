@@ -118,6 +118,7 @@ WORLD     = os.path.join(LIB_DIR, "world")
 DISTFILES = "/var/cache/emerge-dpkg/distfiles"
 BINPKGS   = "/var/cache/emerge-dpkg/binpkgs"      # PKGDIR for -b/-B products
 STATUS    = "/var/lib/dpkg/status"
+DPKG_INFO = "/var/lib/dpkg/info"
 APT_LISTS = "/var/lib/apt/lists"                  # its age is --sync's
 APT_ARCHIVES = "/var/cache/apt/archives"
 # Where -b/-B unpack and build. Portage's own name for it, and a constant for
@@ -3039,11 +3040,12 @@ def same_upstream(v1, v2):
 
 # --- session-critical detection ---------------------------------------------
 #
-# A package is "session-critical" if rebuilding it could restart the running
-# display server / compositor / desktop and take your GUI apps with it. A
-# same-upstream bump here is the dangerous kind: it looks like a harmless
-# rebuild, and no reboot is involved, so an exclude-reboot filter would not
-# help either.
+# A package is "session-critical" if the running display server, compositor
+# or desktop is using its code. Replacing it closes nothing by itself: the
+# session keeps the old files until it ends. What does end it is a package
+# whose own script restarts the display manager, and in trixie only slim's
+# does on every init, with greetd's and seatd's on some (read from every
+# display manager's maintainer scripts, 2026-12-11).
 #
 # Rather than trust a hand-maintained list, we derive the set from the live
 # system: find the processes that ARE the graphical session, see which
@@ -3091,6 +3093,21 @@ _SESSION_LEADER_COMMS = {
     "gnome-shell", "kwin_wayland", "kwin_x11", "plasmashell", "sway",
     "weston", "mutter", "wayfire", "labwc", "hyprland", "river", "cosmic-comp",
     "cinnamon", "xfwm4", "marco", "muffin", "compiz", "openbox", "i3",
+    "niri", "cage", "hikari", "phoc", "phosh", "lomiri", "miriway",
+    "gnome-kiosk", "metacity", "budgie-wm", "ukwm",
+	# X window managers: trixie's x-window-manager providers, most of the
+	# names read from /proc with the program running under Xvfb
+    "9wm", "afterstep", "awesome", "blackbox", "bspwm", "ctwm", "cwm", "dwm",
+    "enlightenment", "evilwm", "fluxbox", "flwm", "fvwm", "fvwm2", "fvwm3",
+    "herbstluftwm", "icewm", "jwm", "lwm", "matchbox-window", "miwm", "mwm",
+    "notion", "pekwm", "qtile", "ratpoison", "sawfish", "spectrwm", "twm",
+    "vtwm", "w9wm", "windowlab", "wm2", "wmaker",
+	# session managers: one of these ending is the session ending
+    "gnome-session-b", "xfce4-session", "mate-session", "cinnamon-sessio",
+    "lxqt-session", "lxsession", "icewm-session", "budgie-session-",
+	# panels and desktops that are a package of their own
+    "xfce4-panel", "xfdesktop", "mate-panel", "gnome-panel", "lxqt-panel",
+    "lxpanel", "budgie-panel",
 	# Trinity: window manager, session manager, desktop and panel; most run
 	# inside tdeinit, but each sets its own comm
     "twin", "ksmserver", "kdesktop", "kicker",
@@ -3099,8 +3116,15 @@ _SESSION_LEADER_COMMS = {
     "sddm-greeter",                     # SDDM <= 0.20
     "sddm-greeter-qt",                  # SDDM >= 0.21, truncated from -qt6
     "lightdm", "lightdm-gtk-gre", "slick-greeter", "ly", "greetd",
-    "tdm",
+    "tdm", "xdm", "wdm", "slim", "nodm", "lxdm-binary", "arctica-greeter",
+    "ukui-greeter", "gtkgreet", "tuigreet", "wlgreet",
+	# the seat daemon a Wayland compositor holds its devices through
+    "seatd",
 }
+
+# Where a leader's binary is when its exe link is unreadable: a user's PATH
+# has neither the sbin directories the display managers are in nor Trinity's.
+_LEADER_DIRS = ("/usr/sbin", "/sbin", "/opt/trinity/bin")
 
 def _proc_comm(pid):
 	try:
@@ -3132,7 +3156,9 @@ def _proc_mapped_code(pid, comm=None):
 	files = set()
 	exe = _proc_exe(pid)
 	if not exe and comm:
-		exe = shutil.which(comm)             # truncated comms simply miss
+		exe = shutil.which(comm, path=os.pathsep.join(
+		    (os.environ.get("PATH", os.defpath),) + _LEADER_DIRS))
+		                                     # truncated comms simply miss
 	if exe:
 		files.add(exe)
 	try:
@@ -3209,10 +3235,54 @@ def compute_session_critical_packages():
 	_session_critical_cache = pkgs
 	return pkgs
 
+_RESTART_ON_UPGRADE = re.compile(
+    r"grep\s+-\w+\s+['\"]?\^restart-on-upgrade['\"]?\s+(/[\w./-]+)")
+
+def ends_session(name):
+	"""True if upgrading `name` restarts the display manager, or the seat
+    daemon, that the running session hangs from: that closes everything in it.
+
+    Read from the installed package's own postinst. debhelper writes
+    `_dh_action=restart` and then an init's command with it, and which of the
+    two commands runs depends on the init; xdm, wdm and Trinity's tdm ask an
+    options file instead. The new version's script is not here to read, and
+    has been the same in practice."""
+	try:
+		with open(f"{DPKG_INFO}/{name}.postinst", encoding="utf-8",
+		          errors="replace") as f:
+			script = f.read()
+	except OSError:
+		return False
+	m = _RESTART_ON_UPGRADE.search(script)
+	if not m and "_dh_action=restart" not in script:
+		return False
+	running = {c for _, c in _find_session_leaders() or []}
+	if name.removesuffix("-trinity") not in running:
+		return False
+	if m:
+		try:
+			with open(m[1], encoding="utf-8", errors="replace") as f:
+				return any(line.startswith("restart-on-upgrade")
+				           for line in f)
+		except OSError:
+			return False
+	systemd = os.path.isdir("/run/systemd/system")
+	for line in script.splitlines():
+		if "$_dh_action" not in line:
+			continue
+		if "deb-systemd-invoke" in line:
+			if systemd:
+				return True
+		elif "invoke-rc.d" in line and not (
+		    systemd and "--skip-systemd-native" in line):
+			return True
+	return False
+
 def session_impact(name, oldver, newver):
 	"""How much moving a package actually disturbs the running session.
 
     None      -- not code the session is using.
+    "ends"    -- its own script restarts the display manager.
     "rebuild" -- same upstream, only the Debian revision/binNMU/security
                  suffix moved.
     "upgrade" -- a real upstream version change.
@@ -3227,6 +3297,8 @@ def session_impact(name, oldver, newver):
     old one. Worth saying, not worth planning downtime around."""
 	if not is_session_critical(name):
 		return None
+	if ends_session(name):
+		return "ends"
 	if oldver and newver and same_upstream(oldver, newver):
 		return "rebuild"
 	return "upgrade"
@@ -3285,8 +3357,10 @@ def _format_movers(movers):
 				lines.append(f"          it loads later use the new build "
 				             f"until you log out")
 			else:
-				lines.append(f"        {YELLOW('! session-critical')}: this "
-				             f"may restart X/Wayland and close running apps")
+				lines.append(f"        {YELLOW('! session-critical')}: your "
+				             f"session keeps the old version until you")
+				lines.append("          log out; do that soon after, since "
+				             "programs may mix the two")
 	return lines
 
 # ---------------------------------------------------------------------------
@@ -3386,7 +3460,7 @@ def print_merge_list(merges, verbose, depths=None):
     `depths` indents each line, as merge_tree() works them out."""
 	n_new = n_up = n_down = n_re = 0
 	dl = 0
-	rebuilt, upgraded = [], []
+	rebuilt, upgraded, ending = [], [], []
 	for at, (name, newver, oldver, size, kind, use) in enumerate(merges):
 		if oldver is None:
 			flag, col = "N", GREEN; n_new += 1
@@ -3405,7 +3479,10 @@ def print_merge_list(merges, verbose, depths=None):
 		# distinguishing a rebuild from a real version change
 		if flag in "UD":
 			impact = session_impact(name, oldver, newver)
-			if impact == "rebuild":
+			if impact == "ends":
+				line += f" {RED('(ends session)')}"
+				ending.append(name)
+			elif impact == "rebuild":
 				line += f" {BLUE('(session rebuild)')}"
 				rebuilt.append(name)
 			elif impact == "upgrade":
@@ -3432,7 +3509,15 @@ def print_merge_list(merges, verbose, depths=None):
 		print()
 		ewarn(f"{len(upgraded)} package(s) in use by your graphical session "
 		      f"would be upgraded: {_names(upgraded)}")
-		ewarn("Applying these may restart X/Wayland and close running apps.")
+		ewarn("The session goes on with the old version until you log out. Do "
+		      "so soon after:")
+		ewarn("a program that loads a part of the new version may misbehave.")
+	if ending:
+		print()
+		ewarn(f"Upgrading {_names(ending)} restarts your display manager: the "
+		      f"session ends and everything")
+		ewarn("open in it closes. Save your work, and run this from a text "
+		      "console or over ssh.")
 	if rebuilt:
 		print()
 		einfo(f"{len(rebuilt)} package(s) in use by your graphical session "
@@ -8367,8 +8452,8 @@ Options:
                  When the only obstacle is a same-upstream Debian revision
                  bump (e.g. libgbm1 25.0.7-2 -> 25.0.7-2+deb13u1, a stable-
                  update rebuild of the same upstream), the wall says so, and
-                 flags any session-critical package (Mesa, Xorg, Wayland,
-                 display managers) whose rebuild could restart your desktop.
+                 flags any package your running desktop is using (Mesa,
+                 Xorg, Wayland, display managers).
                  Under --ask you are then offered to allow just those
                  packages to move; otherwise use --with (below).
 
@@ -9369,8 +9454,8 @@ def main(argv):
 			crit = [m for m in w.movers if m["session_critical"]]
 			if crit and not all(m["same_upstream"] for m in crit):
 				print()
-				ewarn("Some packages above are session-critical; allowing "
-				      "them may close your running graphical session.")
+				ewarn("Some packages above are in use by your graphical "
+				      "session. Log out soon after they move.")
 			elif crit:
 				print()
 				einfo("Those are rebuilds of libraries your session is using: "

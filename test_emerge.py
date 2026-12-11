@@ -9083,7 +9083,73 @@ class TestSessionWarningTiers(unittest.TestCase):
 		out = self.render([self.row("libgbm1", "25.1.0-1", "25.0.7-2")])
 		self.assertIn("(session)", out)
 		self.assertNotIn("(session rebuild)", out)
-		self.assertIn("close running apps", out)
+		self.assertIn("until you log out", out)
+		self.assertNotIn("session ends", out)
+
+	DH = ('	if [ -n "$2" ]; then\n		_dh_action=restart\n	else\n'
+	      '		_dh_action=start\n	fi\n')
+	SYSTEMD = "	deb-systemd-invoke $_dh_action 'slim.service' >/dev/null\n"
+	SYSV = "	invoke-rc.d --skip-systemd-native slim $_dh_action || exit 1\n"
+
+	def ends(self, name, script, leaders, systemd, options=None):
+		"""ends_session() over a postinst, an init and an options file."""
+		with tempfile.TemporaryDirectory() as d:
+			opt = os.path.join(d, "dm.options")
+			if options is not None:
+				with open(opt, "w") as f:
+					f.write(options)
+			with open(os.path.join(d, name + ".postinst"), "w") as f:
+				f.write(script.replace("@OPT@", opt))
+			self.mod.DPKG_INFO = d
+			self.mod._find_session_leaders = lambda: [
+			    (str(i), c) for i, c in enumerate(leaders)]
+			real = os.path.isdir
+			with mock.patch.object(
+			    self.mod.os.path, "isdir",
+			    lambda p: systemd if p == "/run/systemd/system" else real(p)):
+				return self.mod.ends_session(name)
+
+	def test_a_display_manager_that_restarts_itself(self):
+		"""Debian's slim: the one display manager in trixie whose upgrade
+		closes the session on systemd."""
+		self.assertTrue(self.ends("slim", self.DH + self.SYSTEMD,
+		                          ["slim", "Xorg"], True))
+		self.assertFalse(self.ends("slim", self.DH + self.SYSTEMD,
+		                           ["slim", "Xorg"], False))
+
+	def test_a_sysv_restart_counts_only_without_systemd(self):
+		"""greetd's postinst: the line skips itself under systemd."""
+		self.assertTrue(self.ends("greetd", self.DH + self.SYSV,
+		                          ["greetd"], False))
+		self.assertFalse(self.ends("greetd", self.DH + self.SYSV,
+		                           ["greetd"], True))
+
+	def test_one_that_is_not_running_ends_nothing(self):
+		self.assertFalse(self.ends("slim", self.DH + self.SYSTEMD,
+		                           ["lightdm", "Xorg"], True))
+
+	def test_one_that_only_starts_or_reloads(self):
+		self.assertFalse(self.ends("gdm3", "	invoke-rc.d gdm3 reload\n",
+		                           ["gdm3"], True))
+
+	def test_the_options_file_decides_for_xdm_wdm_and_tdm(self):
+		script = "if ! grep -qs ^restart-on-upgrade @OPT@; then\n"
+		for name in ("xdm", "wdm", "tdm-trinity"):
+			with self.subTest(name=name):
+				comm = [name.removesuffix("-trinity")]
+				self.assertTrue(self.ends(name, script, comm, False,
+				                          "restart-on-upgrade\n"))
+				self.assertFalse(self.ends(name, script, comm, False,
+				                           "no-restart-on-upgrade\n"))
+				self.assertFalse(self.ends(name, script, comm, False))
+
+	def test_the_plan_says_the_session_ends(self):
+		self.mod._session_critical_cache = {"slim"}
+		self.mod.ends_session = lambda name: name == "slim"
+		out = self.render([self.row("slim", "1.4.1-2", "1.4.1-1")])
+		self.assertIn("(ends session)", out)
+		self.assertIn("everything", out)
+		self.assertNotIn("(session rebuild)", out)
 
 	def test_both_kinds_are_reported_separately(self):
 		self.mod._session_critical_cache = {"libgbm1", "libegl1"}
@@ -9122,7 +9188,7 @@ class TestSessionWarningTiers(unittest.TestCase):
 	def test_wall_stays_loud_for_a_real_upgrade(self):
 		text = "\n".join(self.mod._format_movers(self.mover(False)))
 		self.assertIn("session-critical", text)
-		self.assertIn("close running apps", text)
+		self.assertIn("log out", text)
 
 
 # ---------------------------------------------------------------------------
@@ -9434,7 +9500,7 @@ class TestVerifier(unittest.TestCase):
 
 	def setUp(self):
 		self.mod = load()
-		self.patch(self.mod.shutil, "which", lambda n: "/usr/bin/" + n)
+		self.patch(self.mod.shutil, "which", lambda n, path=None: "/usr/bin/" + n)
 		self.warnings = []
 		self.mod.ewarn = self.warnings.append   # keep test output quiet
 
@@ -9607,7 +9673,7 @@ class TestVerifier(unittest.TestCase):
 		self.assertFalse(os.path.exists(scratch))
 
 	def test_missing_gpgv_disables_verification(self):
-		self.patch(self.mod.shutil, "which", lambda n: None)
+		self.patch(self.mod.shutil, "which", lambda n, path=None: None)
 		v = self.mod.Verifier(True)
 		self.addCleanup(v.close)
 		self.assertFalse(v.enabled)
@@ -9856,7 +9922,8 @@ class TestSessionLeaderComms(unittest.TestCase):
 		"""Each of these is a real binary whose name exceeds the limit. The
 		expected value is the truncation, not the name."""
 		for binary in ("gdm-session-worker", "sddm-greeter-qt6",
-		               "lightdm-gtk-greeter"):
+		               "lightdm-gtk-greeter", "gnome-session-binary",
+		               "cinnamon-session", "matchbox-window-manager"):
 			with self.subTest(binary=binary):
 				self.assertGreater(len(binary), self.COMM_MAX,
 				                   "this case is pointless if it fits")
@@ -9995,7 +10062,7 @@ class TestSessionCritical(unittest.TestCase):
 		"""Executable mappings and shared libraries, but not data the process
         happens to have mmap'd -- a font upgrade cannot restart a session."""
 		self.no_exe()
-		self.patch(self.mod.shutil, "which", lambda _c: None)
+		self.patch(self.mod.shutil, "which", lambda _c, path=None: None)
 		self.fake_maps(MAPS_FULL)
 		files = self.mod._proc_mapped_code("1", "kwin_wayland")
 		self.assertEqual(files, {"/usr/bin/kwin_wayland",
@@ -10008,7 +10075,7 @@ class TestSessionCritical(unittest.TestCase):
         such a mapping to its first word, so the library went unrecognised
         and its package was never flagged."""
 		self.no_exe()
-		self.patch(self.mod.shutil, "which", lambda _c: None)
+		self.patch(self.mod.shutil, "which", lambda _c, path=None: None)
 		self.fake_maps(
 		    "7f00-7f01 r-xp 00000000 08:01 100 /usr/lib/my libs/libodd.so.1\n")
 		self.assertEqual(self.mod._proc_mapped_code("1", "kwin_wayland"),
@@ -10019,7 +10086,7 @@ class TestSessionCritical(unittest.TestCase):
         ' (deleted)'; that is exactly the case worth reporting, so the marker
         must come off rather than the path being lost."""
 		self.no_exe()
-		self.patch(self.mod.shutil, "which", lambda _c: None)
+		self.patch(self.mod.shutil, "which", lambda _c, path=None: None)
 		self.fake_maps(
 		    "7f00-7f01 r-xp 00000000 08:01 100 /usr/lib/libgbm.so.1 (deleted)\n")
 		self.assertEqual(self.mod._proc_mapped_code("1", "kwin_wayland"),
@@ -10027,7 +10094,7 @@ class TestSessionCritical(unittest.TestCase):
 
 	def test_anonymous_mappings_are_still_ignored(self):
 		self.no_exe()
-		self.patch(self.mod.shutil, "which", lambda _c: None)
+		self.patch(self.mod.shutil, "which", lambda _c, path=None: None)
 		self.fake_maps("7f00-7f01 rw-p 00000000 00:00 0 \n"
 		               "7f02-7f03 r-xp 00000000 00:00 0 [vdso]\n"
 		               "7f04-7f05 r-xp 00000000 08:01 1 /usr/lib/libok.so\n")
@@ -10048,7 +10115,7 @@ class TestSessionCritical(unittest.TestCase):
         only way to learn which package ships it."""
 		self.no_exe()
 		self.patch(self.mod.shutil, "which",
-		           lambda c: "/usr/bin/kwin_wayland"
+		           lambda c, path=None: "/usr/bin/kwin_wayland"
 		           if c == "kwin_wayland" else None)
 		self.fake_maps(MAPS_LIBS_ONLY)
 		files = self.mod._proc_mapped_code("1", "kwin_wayland")
@@ -10057,7 +10124,7 @@ class TestSessionCritical(unittest.TestCase):
 	def test_path_fallback_is_not_used_when_exe_is_readable(self):
 		self.patch(self.mod.os, "readlink", lambda _p: "/usr/bin/real")
 		self.patch(self.mod.shutil, "which",
-		           lambda _c: self.fail("PATH consulted despite a usable exe"))
+		           lambda _c, path=None: self.fail("PATH consulted despite a usable exe"))
 		self.fake_maps(MAPS_LIBS_ONLY)
 		self.assertIn("/usr/bin/real",
 		              self.mod._proc_mapped_code("1", "kwin_wayland"))
@@ -10077,7 +10144,7 @@ class TestSessionCritical(unittest.TestCase):
 		"""comm is capped at 15 chars, so some names cannot be resolved; that
         is a miss, not a crash."""
 		self.no_exe()
-		self.patch(self.mod.shutil, "which", lambda _c: None)
+		self.patch(self.mod.shutil, "which", lambda _c, path=None: None)
 		self.fake_maps(MAPS_LIBS_ONLY)
 		files = self.mod._proc_mapped_code("1", "gdm-session-wor")
 		self.assertEqual(files, {"/usr/lib/libfoo.so.1"})

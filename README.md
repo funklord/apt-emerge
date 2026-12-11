@@ -5,8 +5,8 @@ apt takes the newest version of the package you asked for, and when that
 version wants a newer library than you have, the library comes too -- a
 newer libc, a newer systemd, a newer graphics stack -- even where an older
 release of the same program would have run on what is installed. Some of
-those upgrades want a reboot; some restart the desktop you are sitting at
-and close everything open on it. A configuration file you have edited and a
+those upgrades want a reboot; some replace the desktop you are sitting at
+while it runs. A configuration file you have edited and a
 package has changed either stops the install to ask keep-or-replace, or,
 told not to ask, is left beside yours as `.dpkg-dist` for a merge nobody
 gets round to. A Python program that is not in the archive cannot be
@@ -42,8 +42,8 @@ How it differs from what you would otherwise use:
 - **needrestart** tells you after an upgrade what is still running old
   code. apt-emerge tells you before, in the plan, which upgrades touch the
   code your running X or Wayland session has loaded -- and tells a Debian
-  rebuild that leaves the session running apart from an upstream change
-  that may restart it.
+  rebuild apart from a new upstream version, and both from a package that
+  restarts the display manager and so ends the session.
 - **dpkg alone**, on a machine without apt, installs a `.deb` you already
   have and resolves nothing. apt-emerge's dpkg backend reads your sources,
   fetches signed indexes and checks them with `gpgv`, resolves dependencies
@@ -223,9 +223,11 @@ the code they have loaded — rather than a hardcoded list:
 [ebuild  U    ] libglx-mesa0-25.0.7-2+deb13u1 [25.0.7-2] (session rebuild) 140.0 KiB
 ```
 
-A Debian point-release rebuild is marked `(session rebuild)` and says your
-session keeps running; only a real upstream version change gets the warning
-that it may restart X or Wayland and close what you have open.
+A running program keeps the files it started with, so neither a Debian
+rebuild, marked `(session rebuild)`, nor a new upstream version, marked
+`(session)`, closes anything; after the second you are told to log out soon.
+A package whose own script restarts the display manager, as `slim`'s does, is
+marked `(ends session)`: that one closes everything you have open.
 
 **Signature verification on the dpkg backend.** `--sync` checks the
 archive's InRelease or Release signature with `gpgv`, honouring `signed-by`,
@@ -288,8 +290,9 @@ covered:
   solution exists.
 - The dpkg backend is exercised end to end in tests, but has not been run on
   a real machine that lacks `apt-get`.
-- Session detection is verified on KDE Plasma with sddm; GNOME and the
-  various greeters are not. Process names are matched against
+- Session detection is verified on KDE Plasma with sddm and on Trinity with
+  tdm; most other desktops' process names were read with them running on a
+  virtual display, and the greeters' come from their packages. Process names are matched against
   `/proc/PID/comm`, which the kernel truncates to 15 characters, so a
   greeter whose binary name is longer has to be listed in its truncated
   spelling — a rule the tests enforce, after SDDM 0.21 renamed its greeter

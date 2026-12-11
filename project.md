@@ -516,10 +516,19 @@ version of this scenario that tests what it claims to.
 
 ## Session-critical detection (newest work)
 
-**Purpose:** warn that upgrading a package could restart X/Wayland and close
-running GUI apps — the one class where "same-upstream, harmless" is false
-(Mesa/compositor rebuilds), and where an "exclude-reboot" filter wouldn't help
-(no reboot involved).
+**Purpose:** say which upgrades replace code the running X or Wayland session
+is using, and which of those end the session.
+
+**Almost none end it, measured 2026-12-11.** This section, the README and the
+plan said an upgrade "may restart X/Wayland and close running apps". The
+maintainer scripts of every display manager in trixie, of Trinity's tdm, the
+X server, dbus, systemd and elogind were read: on upgrade, `slim` restarts
+under systemd, `greetd` without it, `seatd` either way, and xdm, wdm and tdm
+only where their options file says `restart-on-upgrade`. The rest reload or
+do nothing, and no library or X server package restarts anything. So
+`ends_session()` reads the installed postinst of a *running* display manager
+and only that is told as "the session ends"; everything else says the session
+goes on with the old files until logout.
 
 **Mechanism (derived, not a hardcoded list):**
 1. `_find_session_leaders()` — scan `/proc/*/comm` for names in
@@ -560,16 +569,20 @@ not just `--no-dep-upgrade` walls: session-in-use upgrades get an inline
 
 **Verified on the target desktop:** all five leaders (`sddm`, `Xorg`,
 `kwin_wayland`, `Xwayland`, `plasmashell`) are matched with no `comm`
-truncation problems, so the 15-char audit is clean for KDE/sddm at least. GNOME
-and the greeter entries (`gdm-session-wor`, `lightdm-gtk-gre`) are still
-unverified against a real session.
+truncation problems, so the 15-char audit is clean for KDE/sddm at least. The
+greeter entries (`gdm-session-wor`, `lightdm-gtk-gre`) are from file lists.
 
 **Trinity was missed until 2026-12-10.** Only `Xorg` matched on a Trinity
 desktop, so a batch replacing the running `twin`, `ksmserver` and `tdm` was
 listed with no marker at all. Their names were read from the live session:
 all but `tdm` and `kdesktop` run inside `tdeinit`, and each sets its own
 `comm`. An unlisted desktop fails silently: with an X server found, the
-scan counts as having looked.
+scan counts as having looked. So the list was filled from the archive the
+next day: trixie's providers of x-window-manager, x-session-manager and
+x-display-manager and its Wayland compositors, 45 of the names read from
+/proc with the program running in a container under Xvfb or headless, the
+rest from the packages' file lists. Not listed: clfswm, stumpwm and xmonad,
+whose process name depends on the Lisp or on the user's own build.
 
 **Remaining gaps:**
 - The maintained thing is `_SESSION_LEADER_COMMS` (process names), much
@@ -1288,7 +1301,7 @@ GNOME session. The record:
   mirror with `-updates`/`-security` pockets. The `libsdl3-dev` deb13u1 wall
   reproduces exactly, and doing so found three bugs (see that section).
 - ~~**A graphical session.**~~ Done on KDE Plasma Wayland + sddm; found and
-  fixed the two permission traps in session detection. GNOME/gdm still unseen.
+  fixed the two permission traps in session detection.
 - **apt-less embedded box** — mostly closed, and not by finding hardware. See
   backlog item 7: `pick_backend` decides on `shutil.which("apt-get")`, so
   hiding it is the whole of "apt-less" from the program's side, and a local
@@ -1985,12 +1998,10 @@ write surface ever needs testing.
    15-character limit is measured against the running kernel rather than
    hardcoded from memory.
 
-   **Still unverified: GNOME/gdm.** Deliberately not guessed at — the whole
-   point of the audit is that a wrong entry fails silently, and adding
-   plausible names without a box to check them on is how the sddm entry got
-   there. `gnome-shell` and `gdm-session-wor` are the ones that matter and
-   both are present; what is unchecked is whether GNOME has other leaders
-   worth naming.
+   ~~Still unverified: GNOME/gdm.~~ **Read 2026-12-11** in a container, with
+   no GNOME machine: headless `gnome-shell` and `gnome-session-binary` report
+   `gnome-shell` and `gnome-session-b`, and gdm3 ships `gdm3` and
+   `gdm-session-worker`.
 6. ~~Session-critical noise~~ — **done**. A same-upstream bump is now reported
    as `(session rebuild)` with an einfo saying the session keeps running; only
    a real upstream change keeps `(session)` and the restart warning. The

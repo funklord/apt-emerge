@@ -298,8 +298,7 @@ just to install a leaf.
 It is not a version pin: it searches older target versions until one fits,
 and fails \(em naming the dependency that formed the wall \(em if none does.
 When the only obstacle is a same-upstream Debian revision bump, the wall says
-so, and flags any session-critical package whose rebuild could restart your
-desktop.
+so, and flags any package your running desktop is using.
 .TP
 .BI --backtrack= n
 How hard to search when a
@@ -659,8 +658,9 @@ are taken first-match unless the exhaustive retry is reached, and the search
 is bounded by a step budget \(em exceeding it reports a solver limit rather
 than claiming no solution exists.
 .PP
-Session detection is verified on KDE Plasma with sddm; GNOME and the various
-greeters are not.
+Session detection is verified on KDE Plasma with sddm and on Trinity with tdm;
+most other desktops' process names were read on a virtual display, and the
+greeters' come from their packages.
 .SH SEE ALSO
 .BR apt-get (8),
 .BR apt-mark (8),
