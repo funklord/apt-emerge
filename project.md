@@ -624,9 +624,22 @@ Debian already parks updated conffiles as `.dpkg-dist`/`.ucf-dist` (== Portage's
 
 - Every apt/dpkg install runs with `--force-confold --force-confdef` so nothing
   prompts mid-install; updates are parked.
-- `archive_settled()` runs **after** install and archives the as-shipped state
-  of conffiles dpkg did NOT park (unmodified → on-disk == as-shipped) to
-  `ARCHIVE_DIR`. Parked files keep their older archive entry = the ancestor.
+- `archive_settled()` runs **after** install and archives the conffiles that
+  are what dpkg recorded as shipped, by md5, to `ARCHIVE_DIR`. **Until
+  2026-12-11 it took every file dpkg had not parked, and that lost edits.**
+  dpkg parks nothing where the package did not change a file the user did, so
+  after `emerge foo` at an unchanged conffile the archive held the user's
+  copy as the original; at the next change the file was "unmodified locally"
+  and the new version took its place. Reproduced on both backends. So an
+  ancestor identical to the user's file is not believed beside a parked
+  update either: neither dpkg nor ucf parks one beside an untouched file.
+- `keep_originals()` runs **before** install: of every edited conffile with no
+  ancestor the original is fetched, at the installed version, and taken only
+  if its md5 is the recorded one. Measured on the holder's machines the same
+  day: 20 edited files in 17 packages, the originals of 16 still to be had
+  and 1 archived; after the next Devuan release none would be, as its archive
+  is on no snapshot server and the sources then name the new release only.
+  For Debian the snapshot lookup also asks stable and oldstable of that day. Parked files keep their older archive entry = the ancestor.
   `_retire()` promotes the parked copy to ancestor once resolved.
   **Timing is load-bearing** — a past bug archived the *incoming* .deb before
   install, making new==ancestor and silently discarding every update.

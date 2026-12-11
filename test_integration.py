@@ -1725,7 +1725,7 @@ class ConfigMergingEndToEnd(Narrated):
 		return os.path.join(self.etc, "emtest.conf")
 
 	def archiver_sees_the_scratch_tree(self):
-		"""Point conffiles_of at where the file really is.
+		"""Point conffile_sums at where the file really is.
 
 		dpkg records conffile paths relative to `/`, and reports
 		`/etc/emtest.conf` no matter what `--root` it was given. Everything
@@ -1738,7 +1738,10 @@ class ConfigMergingEndToEnd(Narrated):
 		The filtering archive_settled performs is still the real thing,
 		operating on files real dpkg really produced."""
 		path = self.target()
-		self.m.conffiles_of = lambda pkgs, **kw: {p: [path] for p in pkgs}
+		real = self.m.conffile_sums
+		self.m.conffile_sums = lambda pkgs, **kw: {
+		    p: {path: md5 for md5 in files.values()}
+		    for p, files in real(pkgs, **kw).items()}
 
 	def read(self, path):
 		with open(path) as f:
@@ -1766,9 +1769,7 @@ class ConfigMergingEndToEnd(Narrated):
 		self.assertIn("newkey = added", self.read(parked))
 
 	def test_an_untouched_conffile_is_replaced_with_no_parked_copy(self):
-		"""The other half, and what archive_settled's timing depends on: if
-		nothing is parked, what is on disk *is* the as-shipped version and is
-		safe to record as the next ancestor."""
+		"""The other half: what is on disk is then the as-shipped version."""
 		self.dpkg_install(self.build("1.0", "setting = original\n"))
 		self.dpkg_install(self.build("2.0", "setting = updated\n"))
 		self.assertFalse(os.path.exists(self.target() + ".dpkg-dist"))
@@ -1780,6 +1781,21 @@ class ConfigMergingEndToEnd(Narrated):
 		self.dpkg_install(self.build("1.0", "setting = original\n"))
 		self.assertEqual(self.m.conffiles_of(["emtest-cfg"]),
 		                 {"emtest-cfg": [self.CONFFILE]})
+
+	def test_an_edit_the_package_never_touched_is_not_the_original(self):
+		"""2.0 ships the file unchanged, so dpkg parks nothing and keeps the
+		user's. That was archived as shipped, and at 3.0 the edit was
+		dropped as "unmodified locally"."""
+		self.archiver_sees_the_scratch_tree()
+		old = "a = 1\nb = 2\nc = 3\nd = 4\n"
+		self.dpkg_install(self.build("1.0", old))
+		self.m.archive_settled(self.conf, ["emtest-cfg"])
+		self.write(self.target(), old.replace("a = 1", "a = MINE"))
+		self.dpkg_install(self.build("2.0", old))
+		self.assertFalse(os.path.exists(self.target() + ".dpkg-dist"))
+		self.assertEqual(self.m.archive_settled(self.conf, ["emtest-cfg"]), 0)
+		self.assertEqual(self.read(self.m.archive_path(
+		    self.conf, self.target())), old)
 
 	# -- the round trip ----------------------------------------------------
 

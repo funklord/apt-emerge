@@ -5611,7 +5611,40 @@ class DpkgBackend:
 			efail(BOLD(str(e))); sys.exit(1)
 		if opts["fetchonly"]:
 			einfo("Fetch complete."); return
+		keep_originals_quietly(self, load_conf())
 		self._install(merges, debs, opts)
+
+	def original_debs(self, wanted, into):
+		"""(package, path) of the .deb each of `wanted`, {name: version}, was
+		installed from, where it is still here or in the tree."""
+		left = dict(wanted)
+		for fn in (os.listdir(DISTFILES) if os.path.isdir(DISTFILES) else ()):
+			name, _, rest = fn.partition("_")
+			if name in left and fn.endswith(".deb") and rest.startswith(
+			    left[name].split(":", 1)[-1] + "_"):
+				del left[name]
+				yield name, os.path.join(DISTFILES, fn)
+		bases = [b for b, *_ in read_sources()] if left else []
+		for tree in (os.listdir(TREE_DIR) if left and os.path.isdir(TREE_DIR)
+		             else ()):
+			with open(os.path.join(TREE_DIR, tree), errors="replace") as f:
+				found = [st for st in parse_stanzas(f.read())
+				         if left.get(st.get("Package")) == st.get("Version")]
+			for st in found:
+				if st["Package"] not in left:
+					continue
+				for base in bases:
+					try:
+						data = fetch(f"{base}/{st['Filename']}", timeout=15,
+						             limit=int(st.get("Size", 0)) or None)
+					except (OSError, ValueError, RuntimeError, KeyError):
+						continue
+					path = os.path.join(into, st["Package"] + ".deb")
+					with open(path, "wb") as f:
+						f.write(data)
+					del left[st["Package"]]
+					yield st["Package"], path
+					break
 
 	@uninterrupted()
 	def _install(self, merges, debs, opts):
@@ -6258,7 +6291,21 @@ class AptBackend:
 			if rc == 0:
 				einfo("Fetch complete.")
 			sys.exit(rc)
+		keep_originals_quietly(self, conf)
 		self._install(merges, opts, conf)
+
+	@staticmethod
+	def original_debs(wanted, into):
+		"""(package, path) of the .deb each of `wanted`, {name: version}, was
+		installed from, where apt still has it or a source does."""
+		arch = native_arch("all")
+		end = time.monotonic() + ANCESTOR_BUDGET
+		for name, version in sorted(wanted.items()):
+			deb = _cached_deb(name, version, arch)
+			if deb is None and time.monotonic() < end:
+				deb = _apt_downloaded_deb(name, version, into)
+			if deb:
+				yield name, deb
 
 	@uninterrupted()
 	def _install(self, merges, opts, conf):
@@ -7703,8 +7750,20 @@ def color_diff(a, b, fromfile, tofile):
 def archive_path(conf, path):
 	return os.path.join(conf["archive-dir"], path.lstrip("/"))
 
-def conffiles_of(packages, chunk=500):
-	"""{package: [config file, ...]} for many packages in one dpkg-query.
+def conffiles_of(packages):
+	"""{package: [config file, ...]}."""
+	return {pkg: list(files) for pkg, files in conffile_sums(packages).items()}
+
+def _md5(path):
+	"""The digest dpkg keeps of a config file, or None for no such file."""
+	try:
+		with open(path, "rb") as f:
+			return hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
+	except OSError:
+		return None
+
+def conffile_sums(packages, chunk=500):
+	"""{package: {config file: md5 as shipped}} in one dpkg-query.
 
     Batched rather than one call per package. A fork each costs ~50ms, so a
     1500-package dist-upgrade spent well over a minute doing nothing but
@@ -7725,7 +7784,7 @@ def conffiles_of(packages, chunk=500):
 				rest = line
 			elif ":" in line:
 				cur, _, rest = line.partition(":")
-				out.setdefault(cur, [])
+				out.setdefault(cur, {})
 			else:
 				# Neither a "<package>:" header nor an indented conffile.
 				# Skipping rather than treating it as a header matters: a
@@ -7739,7 +7798,7 @@ def conffiles_of(packages, chunk=500):
 			# dpkg marks a dropped conffile with a trailing "obsolete"
 			if parts and parts[0].startswith("/") \
 			   and "obsolete" not in parts[-1:] and parts[0] not in out[cur]:
-				out[cur].append(parts[0])
+				out[cur][parts[0]] = (parts + [""])[1]
 	return out
 
 def _store_ancestor(conf, target, source):
@@ -7771,18 +7830,20 @@ def _store_ancestor(conf, target, source):
 def archive_settled(conf, packages):
 	"""Record the as-shipped state of config files AFTER a merge.
 
-    Timing matters: only files dpkg installed without parking (i.e. you had
-    not modified them, so on-disk == as-shipped) are archived here. Files
-    that were parked deliberately keep their older archive entry -- that is
+    Only a file that is what dpkg recorded as shipped. Not being parked does
+    not say so: dpkg parks nothing where the package did not change a file
+    the user did, so their copy was archived as the original, and at the
+    next change "unmodified locally -- took the new version" threw the edits
+    away. Files that were parked keep their older archive entry -- that is
     precisely the ancestor dispatch-conf needs -- and are re-archived from
     the parked copy once resolved."""
 	n = 0
 	failed = []
-	for paths in conffiles_of(packages).values():
-		for path in paths:
+	for files in conffile_sums(packages).values():
+		for path, shipped in files.items():
 			if any(os.path.exists(path + s) for s in PENDING_SUFFIXES):
 				continue
-			if os.path.isfile(path):
+			if _md5(path) == shipped:
 				# One file that cannot be copied must not take the rest with
 				# it. This runs *after* a successful install and again from
 				# the failure path, where its whole job is to record what
@@ -7808,10 +7869,67 @@ def archive_settled(conf, packages):
 			ewarn(f"  ... and {len(failed) - 5} more")
 	return n
 
+def keep_originals(be, conf):
+	"""Before a merge, archive the original of every edited config file that
+    has none. The installed version is usually still to be had, and a release
+    later it is not: after one the sources name the new release only, and
+    Devuan's archive is on no snapshot server.
+
+    dpkg's own record of the md5 as shipped decides whether a file is the
+    original, so it does not matter where the package came from. It also
+    finds an archive entry that is the user's own copy, which versions before
+    1.12 made; where no original replaces that, it is better gone."""
+	installed = installed_state()
+	want = {}
+	for pkg, files in conffile_sums(list(installed)).items():
+		for path, shipped in files.items():
+			mine = _md5(path)
+			if mine in (None, shipped) or any(
+			    os.path.exists(path + s) for s in PENDING_SUFFIXES):
+				continue
+			kept = _md5(archive_path(conf, path))
+			if kept == shipped:
+				continue
+			want.setdefault(pkg, {})[path] = shipped
+			if kept == mine:
+				with contextlib.suppress(OSError):
+					os.unlink(archive_path(conf, path))
+	if not want:
+		return 0
+	n = 0
+	with tempfile.TemporaryDirectory(prefix="emerge-original-") as td:
+		debs = be.original_debs(
+		    {pkg: installed[pkg]["Version"] for pkg in want}, td)
+		for pkg, deb in debs:
+			into = os.path.join(td, "files-" + pkg)
+			os.mkdir(into)
+			for path, src in _conffiles_from_deb(
+			    deb, list(want[pkg]), into).items():
+				if _md5(src) == want[pkg][path]:
+					_store_ancestor(conf, path, src)
+					n += 1
+	if n:
+		einfo(f"Kept the original of {n} config file(s) you have edited, to "
+		      f"merge updates with.")
+	return n
+
+def keep_originals_quietly(be, conf):
+	"""keep_originals(), which no merge may fail for."""
+	try:
+		keep_originals(be, conf)
+	except (OSError, RuntimeError, KeyError) as e:
+		ewarn(f"could not keep the originals of edited config files: {e}")
+
 def ancestor_for(conf, path):
 	"""Previously shipped content: our archive, else ucf's cache."""
 	a = archive_path(conf, path)
 	lines = read_lines(a)
+	if lines is not None and lines == read_lines(path) and any(
+	    os.path.exists(path + s) for s in PENDING_SUFFIXES):
+		# An update is parked only beside a file that was edited, so this
+		# is not the original but the user's copy, archived as one before
+		# 1.12. Believing it throws the edits away.
+		lines = None
 	if lines is not None:
 		return lines, "archive"
 	lines = read_lines(os.path.join(UCF_CACHE, path.replace("/", ":")))
@@ -8056,6 +8174,23 @@ def _index_stanza(text, name, version, arch):
 			return stanza
 	return None
 
+def with_older_suites(sources):
+	"""The sources, and after them the same for stable and oldstable. After a
+    release upgrade they name the new release, and what was installed before
+    it is in the old one: by its role, which is what a snapshot of that day
+    knows it under. Signed like any other, so no less checked."""
+	sources = list(sources)
+	out = list(sources)
+	for role in ("stable", "oldstable"):
+		for base, suite, comps, signed_by in sources:
+			old = role + "".join(re.findall(
+			    r"(-security|-updates|/updates)$", suite))
+			if suite.endswith("/") or (base, old) in {
+			    (b, s) for b, s, *_ in out}:
+				continue
+			out.append((base, old, comps, signed_by))
+	return out
+
 def _snapshot_deb(verifier, name, version, arch, when, into,
                   deadline=None):
 	"""The .deb from snapshot.debian.org, through the chain --sync uses.
@@ -8073,7 +8208,7 @@ def _snapshot_deb(verifier, name, version, arch, when, into,
 		ewarn("cannot verify a recovered ancestor without gpgv; "
 		      "not fetching one")
 		return None
-	for base, suite, comps, signed_by in read_sources():
+	for base, suite, comps, signed_by in with_older_suites(read_sources()):
 		if deadline is not None and time.monotonic() > deadline:
 			return None
 		archive = base.rstrip("/").rsplit("/", 1)[-1]

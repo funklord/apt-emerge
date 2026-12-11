@@ -144,6 +144,8 @@ def load():
 	# nor may what this machine happens to run appear after a merge
 	mod.stale_for_real = mod.outdated_processes
 	mod.outdated_processes = lambda: []
+	# nor may a merge look at, or fetch for, this machine's own files
+	mod.keep_originals_quietly = lambda be, conf: None
 	mod._new_kernel = lambda: None
 	# plans name foreign packages by architecture; which is foreign must not
 	# depend on the machine the tests run on
@@ -3000,7 +3002,8 @@ class TestSnapshotChain(unittest.TestCase):
 		self.mod._snapshot_deb(v, "bash", "1.0", "amd64",
 		                       "20260410T120436Z", "/tmp")
 		self.assertFalse(v.stalled)
-		self.assertEqual(asked, ["trixie", "trixie-updates"])
+		self.assertEqual(asked[:2], ["trixie", "trixie-updates"])
+		self.assertIn("oldstable", asked)
 
 	def test_an_oversized_index_is_skipped_not_fatal(self):
 		"""fetch and decompress_bounded raise RuntimeError for their size
@@ -7646,7 +7649,7 @@ class TestPkgConffiles(unittest.TestCase):
 		"""The regression this replaced: a fork per package cost ~50ms, so a
         1500-package upgrade spent over a minute starting processes."""
 		self.stub("".join(f"p{i}:\n" for i in range(300)))
-		self.mod.conffiles_of([f"p{i}" for i in range(300)], chunk=500)
+		self.mod.conffile_sums([f"p{i}" for i in range(300)], chunk=500)
 		self.assertEqual(len(self.calls), 1)
 		self.assertEqual(self.calls[0][:3], ["dpkg-query", "-W",
 		                                     "-f=${Package}:${Conffiles}\n"])
@@ -7664,8 +7667,26 @@ class TestPkgConffiles(unittest.TestCase):
 
 	def test_the_batch_is_chunked_so_the_argument_list_cannot_overflow(self):
 		self.stub("")
-		self.mod.conffiles_of([f"p{i}" for i in range(1100)], chunk=500)
+		self.mod.conffile_sums([f"p{i}" for i in range(1100)], chunk=500)
 		self.assertEqual(len(self.calls), 3)
+
+
+class TestOlderSuites(unittest.TestCase):
+	def test_the_old_release_is_asked_after_the_named_ones(self):
+		"""After bookworm to trixie every lookup was in trixie, where the
+		version that was replaced had never been."""
+		src = [("http://d/debian", "trixie", ["main"], None),
+		       ("http://d/debian", "trixie-updates", ["main"], None),
+		       ("http://d/debian-security", "trixie-security", ["main"], "k"),
+		       ("file:///usb", "./", [], None)]
+		got = em.with_older_suites(src)
+		self.assertEqual(got[:4], src)
+		self.assertEqual([s for _, s, *_ in got[4:]], [
+		    "stable", "stable-updates", "stable-security",
+		    "oldstable", "oldstable-updates", "oldstable-security"])
+		self.assertEqual(em.with_older_suites(
+		    [("http://d/debian", "stable", ["main"], None)])[1][1],
+		    "oldstable")
 
 
 class TestArchiveSettled(unittest.TestCase):
@@ -7686,15 +7707,15 @@ class TestArchiveSettled(unittest.TestCase):
 		os.makedirs(self.etc)
 		self.conf = dict(self.mod.DEFAULT_CONF)
 		self.conf["archive-dir"] = os.path.join(self.dir, "archive")
-		self.conffiles = []
+		self.conffiles, self.sums = [], {}
 		# archive_settled asks for every package's conffiles in one batched
 		# call; the files under test all belong to the first named package
-		self.mod.conffiles_of = lambda pkgs, **kw: {
-		    p: (list(self.conffiles) if i == 0 else [])
-		    for i, p in enumerate(pkgs)}
+		self.mod.conffile_sums = lambda pkgs, **kw: {
+		    p: ({c: self.sums.get(c, "") for c in self.conffiles}
+		        if i == 0 else {}) for i, p in enumerate(pkgs)}
 
 	def conffile(self, name, content, parked=None,
-	             suffix=".dpkg-dist"):
+	             suffix=".dpkg-dist", shipped=None):
 		path = os.path.join(self.etc, name)
 		with open(path, "w") as f:
 			f.write(content)
@@ -7702,6 +7723,8 @@ class TestArchiveSettled(unittest.TestCase):
 			with open(path + suffix, "w") as f:
 				f.write(parked)
 		self.conffiles.append(path)
+		self.sums[path] = hashlib.md5(
+		    (shipped or parked or content).encode()).hexdigest()
 		return path
 
 	def archived(self, path):
@@ -7765,6 +7788,52 @@ class TestArchiveSettled(unittest.TestCase):
 		self.assertEqual(self.mod.archive_settled(self.conf, ["pkg"]), 0)
 		self.assertFalse(self.has_archive(p))
 
+	def test_an_edited_file_that_was_not_parked_is_left_alone_too(self):
+		"""The package did not change it, so dpkg kept the user's without a
+		word. Archived as shipped, the edits were lost at the next change:
+		"unmodified locally -- took the new version"."""
+		p = self.conffile("edited.conf", "my edits\n", shipped="shipped\n")
+		self.assertEqual(self.mod.archive_settled(self.conf, ["pkg"]), 0)
+		self.assertFalse(self.has_archive(p))
+
+	def originals(self, offered, **files):
+		"""keep_originals() where the .deb holds `offered`, {path: text}."""
+		self.mod.installed_state = lambda: {"pkg": {"Version": "1"}}
+		asked = []
+
+		def extract(deb, paths, into):
+			asked.extend(paths)
+			out = {}
+			for path in paths:
+				if path in offered:
+					out[path] = os.path.join(into, os.path.basename(path))
+					with open(out[path], "w") as f:
+						f.write(offered[path])
+			return out
+		self.mod._conffiles_from_deb = extract
+		be = types.SimpleNamespace(
+		    original_debs=lambda want, into: [(n, "/d/x.deb") for n in want])
+		with contextlib.redirect_stdout(io.StringIO()):
+			self.mod.keep_originals(be, self.conf)
+		return asked
+
+	def test_the_original_of_an_edited_file_is_kept_before_a_merge(self):
+		edited = self.conffile("edited.conf", "mine\n", shipped="theirs\n")
+		self.conffile("plain.conf", "same\n")
+		self.conffile("waiting.conf", "mine\n", parked="new\n")
+		asked = self.originals({edited: "theirs\n"})
+		self.assertEqual(asked, [edited])
+		self.assertEqual(self.archived(edited), "theirs\n")
+		self.assertEqual(self.originals({}), [], "asked for it again")
+
+	def test_what_is_not_the_original_is_not_kept(self):
+		"""Neither from a package of the same version and other content, nor
+		in the archive, where older versions put the user's own copy."""
+		p = self.conffile("edited.conf", "mine\n", shipped="theirs\n")
+		self.mod._store_ancestor(self.conf, p, p)
+		self.originals({p: "something else\n"})
+		self.assertFalse(self.has_archive(p))
+
 	def test_an_older_ancestor_survives_a_parked_update(self):
 		p = self.conffile("edited.conf", "my edits\n", parked="shipped v2\n")
 		dest = self.mod.archive_path(self.conf, p)
@@ -7799,8 +7868,7 @@ class TestArchiveSettled(unittest.TestCase):
 	def test_a_later_run_refreshes_the_ancestor(self):
 		p = self.conffile("plain.conf", "shipped v2\n")
 		self.mod.archive_settled(self.conf, ["pkg"])
-		with open(p, "w") as f:
-			f.write("shipped v3\n")
+		self.conffile("plain.conf", "shipped v3\n")
 		self.mod.archive_settled(self.conf, ["pkg"])
 		self.assertEqual(self.archived(p), "shipped v3\n")
 
@@ -7890,8 +7958,8 @@ class TestDispatchConf(unittest.TestCase):
 
         Reproduced with a full disk rather than permissions, because this
         runs as root and root can write where an ordinary user cannot."""
-		first = self.park("first.conf", "old\n", "new\n", ancestor="old\n")
-		second = self.park("second.conf", "old\n", "new\n", ancestor="old\n")
+		first = self.park("first.conf", "# old\n", "# new\n")
+		second = self.park("second.conf", "# old\n", "# new\n")
 		real = self.mod._store_ancestor
 
 		def store(conf, target, source):
@@ -7908,7 +7976,7 @@ class TestDispatchConf(unittest.TestCase):
 		                 f"the review stopped at the first failure: {said}")
 		for target in (first, second):
 			with self.subTest(target=os.path.basename(target)):
-				self.assertEqual(self.content(target), "new\n",
+				self.assertEqual(self.content(target), "# new\n",
 				                 "the update was applied, as it was before")
 				self.assertTrue(self.parked_exists(target),
 				                "a file that could not be retired must stay "
@@ -8170,11 +8238,23 @@ class TestDispatchConf(unittest.TestCase):
 		self.assertFalse(self.parked_exists(t))
 
 	def test_untouched_file_takes_the_new_version(self):
-		"""You never edited it, so there is nothing to preserve."""
+		"""You never edited it, so there is nothing to preserve. Portage's
+		names only: dpkg and ucf park nothing beside an untouched file."""
 		t = self.park("clean.conf", "old\n", "new\n", ancestor="old\n")
+		os.rename(t + ".dpkg-dist", os.path.join(self.etc,
+		                                         "._cfg0000_clean.conf"))
 		self.dispatch()
 		self.assertEqual(self.content(t), "new\n")
-		self.assertFalse(self.parked_exists(t))
+
+	def test_an_ancestor_that_is_the_users_own_copy_is_not_believed(self):
+		"""Archived as the original by a version before 1.12, it made the
+		file "unmodified locally", and the edits were gone."""
+		t = self.park("edited.conf", "a=MINE\nb=2\n", "a=1\nb=TWO\n",
+		              ancestor="a=MINE\nb=2\n")
+		out = self.dispatch("s")
+		self.assertEqual(self.content(t), "a=MINE\nb=2\n")
+		self.assertTrue(self.parked_exists(t))
+		self.assertIn("no archived ancestor", out)
 
 	def test_comment_only_difference_is_applied(self):
 		t = self.park("ws.conf", "# yours\nkey = 1\n",
@@ -8275,10 +8355,10 @@ class TestDispatchConf(unittest.TestCase):
 	# -- scanning ------------------------------------------------------------
 
 	def test_ucf_dist_files_are_picked_up_too(self):
-		t = self.park("ucf.conf", "mine\n", "theirs\n", ancestor="mine\n",
-		              suffix=".ucf-dist")
+		t = self.park("ucf.conf", "MINE\nb\nc\n", "a\nb\nTHEIRS\n",
+		              ancestor="a\nb\nc\n", suffix=".ucf-dist")
 		self.dispatch()
-		self.assertEqual(self.content(t), "theirs\n")
+		self.assertEqual(self.content(t), "MINE\nb\nTHEIRS\n")
 
 	def test_masked_paths_are_left_alone(self):
 		t = self.park("masked.conf", "mine\n", "theirs\n")
