@@ -3684,6 +3684,21 @@ def print_removals(removals, selected):
 	ewarn(f"{len(removals)} installed package(s) would be REMOVED to make "
 	      f"way for this merge.")
 
+def built_together(atom, built, inst):
+	"""Which of `built`, the {name: stanza} one source made, go in with
+    `atom`: what it needs of them, since nothing but this build has that
+    version, and those already installed, which may need each other at the
+    same version. jq alone could not be installed for want of its libjq1."""
+	if atom not in built:
+		return []
+	gives = DpkgBackend._inst_provides(built)
+	names = [atom]
+	names += [n for n in built if n != atom and n in inst
+	          and not n.endswith("-dbgsym")]
+	for name in names:                   # grows as it is walked
+		names += sorted(plan_needs(built[name], built, gives) - set(names))
+	return names
+
 def renamed(removals, stanzas):
 	"""{removed: the planned package that is it under a new name}: one that
     replaces it and provides it, as libssl3t64 does libssl3. `stanzas` is
@@ -6813,6 +6828,7 @@ class AptBackend:
 		for d in debs:
 			print(f"    {GREEN(d)}")
 		if opts["buildpkgonly"]:
+			shutil.rmtree(os.path.dirname(workdir), ignore_errors=True)
 			return False
 		noepoch = newver.split(":", 1)[-1]
 		target = next((d for d in debs
@@ -6820,14 +6836,29 @@ class AptBackend:
 		if target is None:
 			efail(f"no .deb named {atom} among the products")
 			sys.exit(1)
+		built = {}
+		for d in debs:
+			st = next(iter(parse_stanzas(capture(
+			    ["dpkg-deb", "-f", os.path.join(BINPKGS, d)]).stdout)), {})
+			if "Package" in st and d.split("_")[0] == st["Package"]:
+				built[st["Package"]] = (st, os.path.join(BINPKGS, d))
+		wanted = built_together(atom, {n: st for n, (st, _) in built.items()},
+		                        installed_state()) or [atom]
 		# 5.02-1+deb13u1+local1 sorts below the 5.02-1+local1 it updates
-		have = self._installed_version(atom)
-		lower = have and vercmp(newver, have) < 0
+		lower = any(have and vercmp(newver, have) < 0
+		            for have in map(self._installed_version, wanted))
 		self._apt_change(["install"]
 		                 + (["--allow-downgrades"] if lower else [])
-		                 + [os.path.join(BINPKGS, target)], opts,
+		                 + [built[n][1] if n in built
+		                    else os.path.join(BINPKGS, target)
+		                    for n in wanted], opts,
 		                 f"install failed for {atom}")
-		print(f"{ARROW} Installing ({i} of {total}) {BGREEN(pv)}")
+		# only the one asked for is a choice; the others are its dependencies
+		self._pypi_also_installed += [n for n in wanted if n != atom]
+		# As Portage: what is built and in is cleaned, what failed is kept.
+		shutil.rmtree(os.path.dirname(workdir), ignore_errors=True)
+		print(f"{ARROW} Installing ({i} of {total}) {BGREEN(pv)}"
+		      + (f" with {', '.join(wanted[1:])}" if wanted[1:] else ""))
 		print(f"{ARROW} Completed ({i} of {total}) {BGREEN(pv)}")
 		return True
 
@@ -7098,11 +7129,12 @@ class AptBackend:
 		above `+deb13u1` as well, so apt never offers such a package the
 		security update. `moving` is what apt upgrades by itself."""
 		r = capture(["dpkg-query", "-W", "-f=${Package}\t${Version}\t"
-		             "${db:Status-Abbrev}\n"])
+		             "${db:Status-Abbrev}\t${source:Package}\n"])
 		self._src_plan = []
-		unknown = []
+		unknown, planned = [], set()
 		for line in r.stdout.splitlines():
 			parts = line.split("\t")
+			source_name = parts.pop() if len(parts) == 4 else parts[0]
 			m = len(parts) == 3 and re.fullmatch(r"(.+)\+local\d+", parts[1])
 			if (not m or not parts[2].startswith("ii")
 			    or parts[0].endswith("-dbgsym")
@@ -7116,7 +7148,10 @@ class AptBackend:
 			source = self._src_version(package)
 			if source is None:
 				unknown.append(package)
+			elif source_name in planned:
+				continue             # one build gives them all
 			elif vercmp(source, base) > 0:
+				planned.add(source_name)
 				einfo(f"{package}: the archive's source went from {base} to "
 				      f"{source}; building yours again.")
 				self._src_plan.append((package, source, source + "+local1"))

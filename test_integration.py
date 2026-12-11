@@ -2232,7 +2232,16 @@ binary: binary-indep
 		be.resolve_source([self.SRC], self.opts(buildpkgonly=True))
 		be.build(self.opts(buildpkgonly=True))
 		self.assertTrue(os.path.isdir(self.m.PORTAGE_TMPDIR))
-		self.assertIn(f"{self.SRC}-1.0", os.listdir(self.m.PORTAGE_TMPDIR))
+		self.assertEqual(os.listdir(self.m.PORTAGE_TMPDIR), [],
+		                 "a finished build left its tree behind")
+		with self.subTest("a failed one keeps it, to be looked into"):
+			self.RULES = "#!/usr/bin/make -f\nclean:\n%:\n\tfalse\n"
+			self.publish_source("1.1")
+			be.resolve_source([self.SRC], self.opts(buildpkgonly=True))
+			with self.assertRaises(SystemExit):
+				be.build(self.opts(buildpkgonly=True))
+			self.assertEqual(os.listdir(self.m.PORTAGE_TMPDIR),
+			                 [f"{self.SRC}-1.1"])
 
 	@unittest.skipUnless(HAVE_LOCAL_DEB_INSTALL,
 	                     "apt cannot resolve a local .deb against this "
@@ -2265,17 +2274,15 @@ binary: binary-indep
 		"""build() rmtree's the work directory first, so a second run cannot
 		pick up a stale source tree."""
 		self.publish_source("1.0")
-		be = self.m.AptBackend()
-		be.resolve_source([self.SRC], self.opts(buildpkgonly=True))
-		be.build(self.opts(buildpkgonly=True))
 		stale = os.path.join(self.m.PORTAGE_TMPDIR, f"{self.SRC}-1.0",
-		                     "work", "STALE")
+		                     "work", "stale_1.0_all.deb")
+		os.makedirs(os.path.dirname(stale))
 		with open(stale, "w") as f:
 			f.write("x")
 		be = self.m.AptBackend()
 		be.resolve_source([self.SRC], self.opts(buildpkgonly=True))
 		be.build(self.opts(buildpkgonly=True))
-		self.assertFalse(os.path.exists(stale))
+		self.assertNotIn(os.path.basename(stale), os.listdir(self.m.BINPKGS))
 
 
 def _gpg_works():

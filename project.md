@@ -2902,6 +2902,16 @@ dpkg cannot configure as things are, and they join the worklist of any merge,
 kills at random points in three containers, going on with the same command or
 `--resume`, each ended at 13.8 with `apt-get check` silent.
 
+### What one source builds goes in together (2026-12-11)
+
+`emerge -b jq` built jq and then failed: jq needs the libjq1 of the same
+version, which only that build has, and only the package named was handed to
+apt. `built_together()` adds what it needs of its siblings and those already
+installed, which may depend on each other at one version; only the one asked
+for is marked manual, and an upgrade builds a source once for all of them.
+A finished build's tree under PORTAGE_TMPDIR is removed, as Portage does; a
+failed one stays.
+
 ### A name is a name (2026-12-11)
 
 apt-get takes a name it does not know for a glob, a regular expression (a dot

@@ -8674,6 +8674,29 @@ class TestParsedOutputIsNotTranslated(unittest.TestCase):
 			self.assertEqual(env.get("DEBIAN_FRONTEND"), "noninteractive")
 
 
+class TestBuiltTogether(unittest.TestCase):
+	"""`emerge -b jq` built, and then could not install what it had built."""
+
+	BUILT = {"jq": {"Package": "jq", "Version": "1+local1",
+	                "Depends": "libc6, libjq1 (= 1+local1)"},
+	         "libjq1": {"Package": "libjq1", "Version": "1+local1",
+	                    "Depends": "libjq-data"},
+	         "libjq-data": {"Package": "libjq-data", "Version": "1+local1"},
+	         "libjq-dev": {"Package": "libjq-dev", "Version": "1+local1",
+	                       "Depends": "libjq1 (= 1+local1)"},
+	         "jq-dbgsym": {"Package": "jq-dbgsym", "Version": "1+local1"}}
+
+	def test_what_the_asked_for_package_needs_goes_in_with_it(self):
+		self.assertEqual(em.built_together("jq", self.BUILT, {}),
+		                 ["jq", "libjq1", "libjq-data"])
+
+	def test_and_what_is_installed_of_the_same_source(self):
+		"""libjq-dev (= 1) beside a libjq1 at 1+local1 breaks."""
+		self.assertEqual(
+		    em.built_together("libjq-data", self.BUILT, {"libjq-dev": {}}),
+		    ["libjq-data", "libjq-dev", "libjq1"])
+
+
 class TestRenamed(unittest.TestCase):
 	"""A library under a new name is not something the user loses. On the
 	apt backend it was: a release upgrade picked up after a kill refused to
