@@ -317,8 +317,10 @@ covered:
   shown has survived that second pass. The search is bounded by a step
   budget, and exceeding it reports a solver limit rather than claiming no
   solution exists.
-- The dpkg backend is exercised end to end in tests, but has not been run on
-  a real machine that lacks `apt-get`.
+- The dpkg backend has been run on Debian's own arm64 and i386 systems with
+  apt removed, the arm64 one under emulation with 512 MB of memory, and not
+  yet on a physical machine that lacks `apt-get`. Reading one Debian release
+  takes it about 180 MB.
 - Session detection is verified on KDE Plasma with sddm and on Trinity with
   tdm; most other desktops' process names were read with them running on a
   virtual display, and the greeters' come from their packages. Process names are matched against

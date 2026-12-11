@@ -3931,17 +3931,21 @@ def built_together(atom, built, inst):
 		names += sorted(plan_needs(built[name], built, gives) - set(names))
 	return names
 
-def renamed(removals, stanzas):
-	"""{removed: the planned package that is it under a new name}: one that
-    replaces it and provides it, as libssl3t64 does libssl3. `stanzas` is
-    the plan, {name: stanza}. Taking the old one away loses nothing."""
+def renamed(removals, plan):
+	"""{removed: the package that is it under a new name}: one that replaces
+    it and provides it, as libssl3t64 does libssl3. Taking the old one away
+    loses nothing. It is in `plan`, {name: stanza}, or on the system, where a
+    merge was killed between the one's coming and the other's going."""
+	stanzas = {**installed_state(), **half_done(), **plan}
+
 	def names(st, field):
 		return {a[0] for alts in parse_depends(st.get(field, ""))
 		        for a in alts}
 	out = {}
 	for old, _ in removals:
 		for new, st in stanzas.items():
-			if (old.partition(":")[2] == new.partition(":")[2]
+			if (bare(old) in st.get("Replaces", "")      # cheap, and rare
+			        and old.partition(":")[2] == new.partition(":")[2]
 			        and bare(old) in names(st, "Replaces")
 			        and bare(old) in names(st, "Provides")):
 				out.setdefault(old, new)
@@ -4175,11 +4179,14 @@ def installed_state():
 def half_done():
 	"""{name: stanza} of what dpkg unpacked and did not finish configuring,
     or did not finish unpacking. installed_state() leaves these out, so a
-    resolver that asks it alone takes them for absent."""
+    resolver that asks it alone takes them for absent. And what waits for a
+    trigger, which counts as installed: libc-bin's cannot run once libc6 is
+    the next release's, and dpkg then stops over it every time."""
 	with open(STATUS, errors="replace") as f:
 		return {st["Package"]: st for st in parse_stanzas(f.read())
 		        if st.get("Status", "").split()[-1:] in (
-		            ["unpacked"], ["half-configured"], ["half-installed"])}
+		            ["unpacked"], ["half-configured"], ["half-installed"],
+		            ["triggers-pending"], ["triggers-awaited"])}
 
 def stuck_packages(inst, undone):
 	"""Those of `undone`, half_done(), that `dpkg --configure` cannot finish:
@@ -5537,7 +5544,9 @@ class DpkgBackend:
 		inst = installed_state()
 		undone = half_done()
 		stuck = stuck_packages(inst, undone) if undone else set()
-		inst.update({n: st for n, st in undone.items() if n not in stuck})
+		inst.update(undone)
+		for n in stuck:
+			del inst[n]
 		self._warn_multiarch()
 		iprov = self._inst_provides(inst)
 		pins = {}

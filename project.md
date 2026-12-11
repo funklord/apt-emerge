@@ -2072,7 +2072,12 @@ write surface ever needs testing.
    planned it, `emerge hello` installed it and `hello` ran, world held
    it, `-s` searched the synced tree, and `-C hello` removed it. Two
    things a container is not: a non-amd64 box, and one whose dpkg is
-   older than trixie's; neither was asked for.
+   older than trixie's; neither was asked for. **The first done
+   2026-12-11**: Debian's arm64 cloud image with its own kernel, under
+   qemu with 512 MB and apt purged, and an i386 container from bookworm
+   to trixie. It found what amd64 had not: the image names its archive
+   through `mirror+file:`, has sqv and no gpgv, and reading the index
+   took more memory than such a box has.
 8. ~~`-1`/`--oneshot` on the apt backend~~ — **done**. The owner relaxed hard
    rule 3 (see it: the version-pin ban is intact, only the blanket `apt-mark`
    ban was too broad). `--oneshot` now marks the newly-added atoms back to

@@ -5370,6 +5370,19 @@ class TestDpkgBackendDrivesDpkg(unittest.TestCase):
 		self.assertEqual(self.left_behind([server], [lib], tree[:1]),
 		                 ([], ["server"]))
 
+	def test_a_trigger_that_can_no_longer_run_holds_nothing_up(self):
+		"""libc-bin, installed and triggered, when libc6 has moved on."""
+		waits = {"Package": "libc-bin", "Version": "2.36",
+		         "Depends": "libc6 (<< 2.37)",
+		         "Status": "install ok triggers-pending"}
+		libc = {"Package": "libc6", "Version": "2.41"}
+		tree = [libc, {"Package": "libc-bin", "Version": "2.41"}]
+		self.assertEqual(self.left_behind([waits], [libc, waits], tree),
+		                 (["libc-bin"], []))
+		fine = {**waits, "Depends": "libc6"}
+		self.assertEqual(self.left_behind([fine], [libc, fine], [libc, fine]),
+		                 ([], []))
+
 	def test_what_only_waits_to_be_configured_is_left_to_dpkg(self):
 		waits = {"Package": "app", "Version": "1", "Depends": "lib",
 		         "Status": "install ok unpacked"}
@@ -8792,6 +8805,20 @@ class TestRenamed(unittest.TestCase):
 	NEW = {"Package": "libq1t64", "Version": "2", "Replaces": "libq1",
 	       "Provides": "libq1 (= 2)"}
 
+	def setUp(self):
+		for name in ("installed_state", "half_done"):
+			patch = mock.patch.object(em, name, dict)
+			patch.start()
+			self.addCleanup(patch.stop)
+
+	def test_one_that_has_come_already_counts(self):
+		"""A kill between its unpacking and the old one's removal left a
+		release upgrade that refused to be picked up again."""
+		with mock.patch.object(em, "half_done",
+		                       lambda: {"libq1t64": self.NEW}):
+			self.assertEqual(em.renamed([("libq1", "1")], {}),
+			                 {"libq1": "libq1t64"})
+
 	def test_what_counts_as_one(self):
 		rival = {"Package": "m2", "Replaces": "other", "Provides": "mta"}
 		gone = [("libq1", "1"), ("m1", "1"), ("libq1:i386", "1")]
@@ -8802,6 +8829,7 @@ class TestRenamed(unittest.TestCase):
 
 	def test_the_apt_backend_goes_on_and_keeps_it_selected(self):
 		mod = load()
+		mod.installed_state = mod.half_done = dict
 		be = mod.AptBackend()
 		be.removals = [("libq1", "1")]
 		be.plan_stanzas = lambda merges: {"libq1t64": self.NEW}
