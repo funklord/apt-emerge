@@ -2977,6 +2977,15 @@ are all unpacked), and for a kernel the sizes of the ones in /boot, each on
 the filesystem it lands on. It refuses, and under `--ask` only warns: the
 sizes are the packages' own, and ubifs or btrfs with compression needs less.
 
+### A local .deb worked and nobody could tell (2026-12-12)
+
+beerssh reported that emerge cannot install `./build/deb/*.deb` and used apt;
+the inventory session had done exactly that on -03 the same day. Both were
+right about what they saw: the path form worked, and `--help` and the man
+page's examples did not show it, only a sentence under ATOMS. Both now do.
+Checked on the ml350: beerssh's four files plan as apt's, and a file that
+depends on an uninstalled package pulls it from the archive, as apt does.
+
 ### "No outdated packages" was said from old lists (2026-12-10)
 
 The first comparison with apt on real machines found the plans equal and

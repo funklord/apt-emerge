@@ -541,6 +541,14 @@ which the resolver walled on.
 .B emerge -1 strace
 Install without recording it in the world set.
 .TP
+.B emerge -p ./build/deb/foo_1.0_amd64.deb ./build/deb/foo-data_1.0_all.deb
+Show what installing the two local files would do, what they need from the
+archive included; without
+.B -p
+it installs them, as
+.B apt-get install ./file.deb
+does.
+.TP
 .B emerge -pv @system
 Show what re-merging the base system would do.
 .SH ENVIRONMENT

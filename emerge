@@ -9375,6 +9375,7 @@ HELP = f"""
 Usage:
    emerge [ options ] [ action ] [ package | @set ] [ ... ]
    emerge [ options ] [ action ] < @system | @selected | @world >
+   emerge [ options ] ./path/to/file.deb [ ... ]
    emerge < --sync | --version >
    emerge --help
 
