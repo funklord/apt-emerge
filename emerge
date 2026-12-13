@@ -6450,14 +6450,24 @@ class _AptIndex:
 
 def apt_removals(simulation, version_of):
 	"""[(name, version)] for the packages an `apt-get -s` run would remove.
-    apt writes `foo:i386`, and `foo:amd64` at times; arch_name() has why."""
-	out = []
+    apt writes `foo:i386`, and `foo:amd64` at times; arch_name() has why.
+
+    In a release upgrade apt may remove a package to break a loop and
+    install it again later in the same run: a `Remv` and an `Inst` of one
+    name. That package stays, and apt's summary does not count it among
+    the removed. Read as removed, it was listed as `[uninstall]`, held
+    against the @selected guard, and taken out of the world file."""
+	out, back = [], set()
 	for line in simulation.splitlines():
-		m = re.match(r"^Remv ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])?", line)
-		if m:
-			name = arch_name(m[1], m[2])
-			out.append((name, m[3] or version_of(name) or "?"))
-	return out
+		m = re.match(r"^(Remv|Inst) ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])?", line)
+		if not m:
+			continue
+		name = arch_name(m[2], m[3])
+		if m[1] == "Inst":
+			back.add(name)
+		else:
+			out.append((name, m[4] or version_of(name) or "?"))
+	return [(n, v) for n, v in out if n not in back]
 
 class AptBackend:
 	name = "apt"

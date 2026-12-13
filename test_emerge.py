@@ -4666,6 +4666,27 @@ class TestMergeShowsWhatItRemoves(unittest.TestCase):
 		self.assertIn("exim4-base-4.98 (selected)", at_question[0])
 		self.assertEqual(len(self.merged), 1)
 
+	def test_what_apt_removes_and_installs_again_stays(self):
+		"""A release upgrade: apt takes a package out to break a loop and
+		puts it back later in the run. It stays, and apt does not count it
+		removed; emerge listed it, and refused it as a selected package."""
+		class R:
+			returncode, stderr = 0, ""
+			stdout = ("Remv libreoffice-core [1:6.1]\n"
+			          "Remv exim4-base:amd64 [4.98]\n"
+			          "Inst postfix (3.10 Debian:13 [amd64])\n"
+			          "Inst libreoffice-core [1:6.1] (1:7.0 Devuan:4 [amd64])\n")
+		self.mod.capture = lambda cmd, env=None: R
+		self.manual = {"libreoffice-core"}
+		out = self.emerge("-p", "postfix")
+		self.assertIn("uninstall     ] exim4-base-4.98", out)
+		self.assertNotIn("uninstall     ] libreoffice-core", out)
+		self.assertEqual(self.mod.apt_removals(R.stdout, lambda n: None),
+		                 [("exim4-base", "4.98")])
+		self.emerge("postfix")
+		self.assertEqual(len(self.merged), 1)
+		self.assertEqual(self.errors, [])
+
 	def test_fetchonly_removes_nothing_and_says_nothing(self):
 		self.manual = {"exim4-base"}
 		self.assertNotIn("REMOVED", self.emerge("-f", "postfix"))

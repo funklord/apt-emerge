@@ -2977,6 +2977,30 @@ are all unpacked), and for a kernel the sizes of the ones in /boot, each on
 the filesystem it lands on. It refuses, and under `--ask` only warns: the
 sizes are the packages' own, and ubifs or btrfs with compression needs less.
 
+### What apt removes and installs again stays (2026-12-13)
+
+funklap6's Devuan 3 to 4 upgrade (reported from ~/claude, 2026-12-12):
+`emerge -puD @world` listed the same 1680 installs as `apt-get -s
+full-upgrade` but 160 removals to apt's 149. apt, breaking a loop in a
+release upgrade, prints a `Remv` and later an `Inst` of one package
+(LibreOffice there), and its summary does not count that package removed;
+`apt_removals()` read every `Remv`. Such a package was listed as
+`[uninstall]`, could trip the @selected guard, and was taken out of the
+world file after the merge. It is left out now. The machine was off when
+this was fixed, so the 11 names were not checked one by one against the
+simulation; 160 - 149 = 11 with equal installs is the evidence.
+
+The same report has two more, not fixed:
+
+- `emerge -u @world` (`apt-get install` of the world set) failed with
+  apt's "pkgProblemResolver generated breaks" where `apt-get upgrade`
+  planned 1421, and nothing named the packages that break. Saying which
+  would need apt's resolver debug output read; open.
+- A plan that removes a selected package is refused without `-a`, and
+  there is no non-interactive way to accept a plan already reviewed with
+  `-p`; `--deselect` per package is the way there is. Open: whether a
+  flag is worth it, since the guard is this program's own, not Portage's.
+
 ### A program was named as the service whose binary it runs (2026-12-13)
 
 After an upgrade of netcfgd on the ml350 (sysvinit), emerge said the
