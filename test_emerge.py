@@ -9049,7 +9049,39 @@ class TestStillRunningTheOldVersion(unittest.TestCase):
 		self.mod._proc_text = lambda pid, name: "0::/\n"
 		self.mod._proc_exe = lambda pid: "/usr/sbin/nosuchd"
 		self.assertEqual(self.mod._service_of(
-		    "5", {"/usr/sbin/nosuchd": "nosuch"}), "nosuch")
+		    "5", {"/usr/sbin/nosuchd": ("nosuch", ())}), "nosuch")
+
+	def test_a_program_sharing_the_daemons_binary_is_not_the_service(self):
+		"""netcfgd's binary is also its client `ncfg`: an old ncfg was
+		reported as the service netcfgd, which had restarted."""
+		parents = {"40": "1", "41": "40", "50": "30", "30": "1"}
+		self.mod._proc_exe = lambda pid: "/usr/sbin/nosuchd"
+		self.mod._proc_text = lambda pid, name: (
+		    "0::/\n" if name == "cgroup" else f"PPid:\t{parents[pid]}\n")
+		with tempfile.TemporaryDirectory() as d:
+			pidfile = os.path.join(d, "nosuchd.pid")
+			with open(pidfile, "w") as f:
+				f.write("40\n")
+			scripts = {"/usr/sbin/nosuchd": ("nosuch", (pidfile,))}
+			for pid, want in (("40", "nosuch"), ("41", "nosuch"),
+			                  ("50", None)):
+				with self.subTest(pid=pid):
+					self.assertEqual(self.mod._service_of(pid, scripts), want)
+			unread = {"/usr/sbin/nosuchd": (
+			    "nosuch", (os.path.join(d, "absent.pid"),))}
+			self.assertEqual(self.mod._service_of("50", unread), "nosuch")
+
+	def test_an_init_script_gives_its_pidfiles(self):
+		with tempfile.TemporaryDirectory() as d:
+			script = os.path.join(d, "nosuch")
+			with open(script, "w") as f:
+				f.write("DAEMON=/usr/sbin/nosuchd\nPIDFILE=/run/nosuchd.pid\n")
+			real = self.mod.glob.glob
+			with mock.patch.object(self.mod.glob, "glob", lambda pattern: (
+			    [script] if pattern == "/etc/init.d/*" else real(pattern))):
+				found = self.mod._init_scripts()
+		self.assertEqual(found[os.path.realpath("/usr/sbin/nosuchd")],
+		                 ("nosuch", ("/run/nosuchd.pid",)))
 
 	def test_nothing_due_says_nothing(self):
 		self.mod.restarts_due = dict

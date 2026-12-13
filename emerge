@@ -3574,7 +3574,8 @@ def outdated_processes():
 	return out
 
 def _init_scripts():
-	"""{executable: service} from the paths /etc/init.d's scripts name."""
+	"""{executable: (service, pidfiles)} from the paths /etc/init.d's
+    scripts name, a pidfile being a path that ends in .pid."""
 	found = {}
 	for script in sorted(glob.glob("/etc/init.d/*")):
 		try:
@@ -3582,19 +3583,49 @@ def _init_scripts():
 				text = f.read()
 		except OSError:
 			continue
-		for path in re.findall(r"(?<![\w/.-])/(?:usr/|opt/)?[\w./+-]+", text):
-			found.setdefault(os.path.realpath(path), os.path.basename(script))
+		paths = re.findall(r"(?<![\w/.-])/(?:usr/|opt/)?[\w./+-]+", text)
+		pidfiles = tuple(sorted({p for p in paths if p.endswith(".pid")}))
+		for path in paths:
+			found.setdefault(os.path.realpath(path),
+			                 (os.path.basename(script), pidfiles))
 	return found
+
+def _ancestors(pid):
+	"""pid and the processes it descends from, up to init."""
+	chain = []
+	while pid and pid not in ("0", "1") and len(chain) < 64:
+		chain.append(pid)
+		m = re.search(r"^PPid:\s*(\d+)", _proc_text(pid, "status"), re.M)
+		pid = m[1] if m else None
+	return chain
 
 def _service_of(pid, scripts):
 	"""The service a process belongs to, or None: systemd says so in the
-    cgroup, and for a sysvinit script the executable it starts is asked."""
+    cgroup, and for a sysvinit script the executable it starts is asked.
+
+    The same executable may also run as a program: netcfgd's binary is
+    its client `ncfg` as well, and an `ncfg` left from before an upgrade
+    was reported as the service netcfgd, which had restarted. So where
+    the script names a pidfile that can be read, the service is that pid
+    and what descends from it, and nothing else running its binary."""
 	m = re.search(r"/system\.slice/(?:.*/)?([^/\n]+)\.service",
 	              _proc_text(pid, "cgroup"))
 	if m:
 		return m[1]
 	exe = _proc_exe(pid)
-	return scripts.get(os.path.realpath(exe)) if exe else None
+	if not exe or os.path.realpath(exe) not in scripts:
+		return None
+	service, pidfiles = scripts[os.path.realpath(exe)]
+	owners = set()
+	for path in pidfiles:
+		try:
+			with open(path) as f:
+				owners |= set(re.findall(r"\d+", f.read()))
+		except OSError:
+			pass
+	if owners and not owners & set(_ancestors(pid)):
+		return None
+	return service
 
 def _new_kernel():
 	"""The installed kernel that a reboot would change to, or None."""

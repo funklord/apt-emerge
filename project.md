@@ -2977,6 +2977,17 @@ are all unpacked), and for a kernel the sizes of the ones in /boot, each on
 the filesystem it lands on. It refuses, and under `--ask` only warns: the
 sizes are the packages' own, and ubifs or btrfs with compression needs less.
 
+### A program was named as the service whose binary it runs (2026-12-13)
+
+After an upgrade of netcfgd on the ml350 (sysvinit), emerge said the
+service netcfgd still ran the old version, twice of twice, though its
+postinst had restarted it. The stale process was `ncfg`, netcfgd's client,
+which is the same binary under another name and was started from a shell;
+under sysvinit a process was mapped to a service by its executable alone.
+Now, where the script names a pidfile that can be read, only that pid and
+what descends from it is the service; anything else running the binary is a
+program, "close and start again". With no readable pidfile it is as before.
+
 ### A local .deb worked and nobody could tell (2026-12-12)
 
 beerssh reported that emerge cannot install `./build/deb/*.deb` and used apt;
