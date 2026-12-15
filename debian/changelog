@@ -1,3 +1,15 @@
+apt-emerge (1.12-003) unstable; urgency=medium
+
+  * A merge ends when apt has: a daemon a package's script started no
+    longer keeps emerge waiting on apt's output.
+  * A package apt removes and installs again in one run is not listed or
+    deselected as removed.
+  * Under sysvinit, a program running a daemon's binary is not named as
+    the service that is still on the old version.
+  * --help and the man page show installing a local .deb.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Tue, 15 Dec 2026 11:54:49 +0100
+
 apt-emerge (1.12-002) unstable; urgency=medium
 
   * Runs on Python 3.7, as Debian 10 and Devuan 3 have.
