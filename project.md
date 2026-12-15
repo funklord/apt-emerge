@@ -3001,6 +3001,31 @@ The same report has two more, not fixed:
   `-p`; `--deselect` per package is the way there is. Open: whether a
   flag is worth it, since the guard is this program's own, not Portage's.
 
+### A daemon held apt's output and emerge waited for it (2026-12-15)
+
+Reported from ~/claude (funklapthai and acemagic-s1, Devuan 6, 1.12-002):
+`emerge -uD @world` installed all 31 and 69 packages and then never ended.
+apt-get was a zombie; emerge was still reading its stdout, because
+lisa-trinity's postinst had restarted `lisa` and the daemon inherited the
+pipe. `stream_apt` read to EOF before `proc.wait()`, and EOF waits for
+every holder of the pipe, not for apt-get. apt-get itself waits only for
+dpkg, so plain apt never hung. It ended an hour later, when lisa was
+restarted by hand. `capture()` under `uninterrupted()`, which is how the
+dpkg back end runs `dpkg --configure`, had the same fault in
+`communicate()`.
+
+Now `output_of()` reads the pipes with `poll` and also watches the
+process. Once the process has exited, it stops after 2 s with nothing
+on the pipe (`EXITED_QUIET`), and after 30 s at the outside
+(`EXITED_MOST`). It names the process still holding the pipe, found
+through `/proc/*/fd` (as root, everybody's). What a daemon writes
+after that goes nowhere; that is the daemon's fault. Stand-ins with no
+file descriptor still read to EOF. `TestADaemonKeepsTheOutputOpen` uses
+a real `sh` that leaves a `sleep` holding its stdout. With the old code
+the main test took 30.0 s, the child's whole life; with this one it
+takes about 2 s.
+The daemon's side went to ~/src/tde as its own report.
+
 ### A program was named as the service whose binary it runs (2026-12-13)
 
 After an upgrade of netcfgd on the ml350 (sysvinit), emerge said the

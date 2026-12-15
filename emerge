@@ -87,6 +87,7 @@ import io
 import zlib
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -379,6 +380,16 @@ def run(cmd, **kw):
 		return subprocess.run(cmd, text=True, **kw)
 	if kw.pop("capture_output", False):
 		kw.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+	if kw.get("stdout") is subprocess.PIPE and "stdin" not in kw:
+		with start(cmd, **kw) as proc:
+			got = {proc.stdout: b"", proc.stderr: b""}
+			for pipe, chunk in output_of(proc, [p for p in got if p]):
+				got[pipe] += chunk
+			rc = proc.wait()
+		return subprocess.CompletedProcess(
+		    cmd, rc, got[proc.stdout].decode(errors="replace"),
+		    got.get(proc.stderr, b"").decode(errors="replace")
+		    if proc.stderr else None)
 	with start(cmd, text=True, **kw) as proc:
 		out, err = proc.communicate()
 	return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
@@ -427,16 +438,98 @@ def parse_env(**extra):
 	"""Environment for a tool whose output this program reads."""
 	return {**os.environ, **C_MESSAGES, **extra}
 
-def stream_lines(pipe):
+# How long a program's output may stay quiet after it has exited before we
+# stop waiting for the end of it, and how long we wait at the most.
+#
+# Reading to EOF waits for every holder of the pipe, not for the program: a
+# maintainer script that starts a daemon without redirecting it hands the
+# daemon apt-get's stdout, and EOF then comes when the daemon dies. Measured
+# 2026-12-15 on funklapthai and acemagic-s1: lisa-trinity's postinst
+# restarted lisa, every package was installed, apt-get stayed a zombie and
+# emerge -uD @world waited for an hour, until lisa was restarted by hand.
+# apt-get itself only waits for dpkg, so it never hung.
+EXITED_QUIET = 2.0
+EXITED_MOST = 30.0
+
+def pipe_holders(pipes):
+	"""'name (pid)' for each other process holding one of `pipes` open,
+    as far as /proc lets us see -- every process's, as root."""
+	try:
+		ends = {f"pipe:[{os.fstat(p.fileno()).st_ino}]" for p in pipes}
+	except OSError:
+		return []
+	found = []
+	for pid in filter(str.isdigit, os.listdir("/proc")):
+		if int(pid) == os.getpid():
+			continue
+		try:
+			fds = os.listdir(f"/proc/{pid}/fd")
+			if not any(os.readlink(f"/proc/{pid}/fd/{fd}") in ends
+			           for fd in fds):
+				continue
+			with open(f"/proc/{pid}/comm") as f:
+				found.append(f"{f.read().strip()} ({pid})")
+		except OSError:
+			continue                 # gone, or not ours to read
+	return found
+
+def output_of(proc, pipes):
+	"""Yield (pipe, chunk) from `proc`'s binary `pipes` until each reaches
+    EOF -- or until `proc` has exited and they have been quiet for
+    EXITED_QUIET seconds (EXITED_MOST after the exit at the outside), when
+    whoever still holds them is named and they are left behind."""
+	try:
+		fds = {p.fileno(): p for p in pipes}
+	except (AttributeError, OSError, io.UnsupportedOperation):
+		fds = None
+	if fds is None or not hasattr(proc, "poll"):
+		# a stand-in without a file descriptor: EOF is all there is
+		for pipe in pipes:
+			while True:
+				chunk = pipe.read1(4096)
+				if not chunk:
+					break
+				yield pipe, chunk
+		return
+	poller = select.poll()
+	for fd in fds:
+		poller.register(fd, select.POLLIN)
+	exited = heard = None
+	while fds:
+		events = poller.poll(250)
+		now = time.monotonic()
+		for fd, _ in events:
+			chunk = os.read(fd, 65536)
+			if not chunk:
+				poller.unregister(fd)
+				del fds[fd]
+				continue
+			heard = now
+			yield fds[fd], chunk
+		if not fds:
+			return
+		if exited is None:
+			if proc.poll() is not None:
+				exited = heard = now
+			continue
+		if now - heard >= EXITED_QUIET or now - exited >= EXITED_MOST:
+			holders = pipe_holders(fds.values())
+			ewarn(f"{os.path.basename(str(proc.args[0]))} has exited "
+			      f"(status {proc.returncode}), but its output is still "
+			      f"held open by "
+			      f"{', '.join(holders) or 'a process it started'}: a "
+			      f"daemon a package's script started without letting go "
+			      f"of it. Not waiting for it.")
+			return
+
+def stream_lines(pipe, proc=None):
 	"""Yield clean lines from a binary pipe, splitting on both \\n and \\r.
     apt and dpkg emit carriage-return progress (padded overwrite lines)
     that would otherwise get embedded in our output and mangle the
-    terminal -- the cause of run-together, space-padded lines."""
+    terminal -- the cause of run-together, space-padded lines. Given the
+    process writing it, stops once that has exited (output_of)."""
 	buf = b""
-	while True:
-		chunk = pipe.read1(4096)
-		if not chunk:
-			break
+	for _, chunk in output_of(proc, [pipe]):
 		buf += chunk
 		*lines, buf = re.split(rb"[\r\n]", buf)
 		for l in lines:
@@ -465,7 +558,7 @@ def stream_apt(proc, handler, keep=400):
     actually fails. Returns the exit status."""
 	buffered = []
 	in_error = False
-	for line in stream_lines(proc.stdout):
+	for line in stream_lines(proc.stdout, proc):
 		if handler(line):
 			in_error = False
 			continue
@@ -7292,7 +7385,7 @@ class AptBackend:
 		    ["dpkg-buildpackage", "-b", "-uc", "-us"],
 		    cwd=srcdir, env=env, stdout=subprocess.PIPE,
 		    stderr=subprocess.STDOUT)
-		for line in stream_lines(proc.stdout):
+		for line in stream_lines(proc.stdout, proc):
 			print(line)
 		try:
 			proc.stdout.close()      # read to EOF; don't leak the pipe

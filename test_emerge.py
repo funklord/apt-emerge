@@ -8766,6 +8766,85 @@ class TestStreamApt(unittest.TestCase):
 		self.assertNotIn("chatter line 100\n", out)
 
 
+class TestADaemonKeepsTheOutputOpen(unittest.TestCase):
+	"""A maintainer script that starts a daemon without redirecting it hands
+    the daemon apt-get's stdout, so reading to EOF waits for the daemon,
+    not for apt-get. On 2026-12-15 lisa-trinity's postinst did that on two
+    machines: every package was in, apt-get was a zombie, and emerge -uD
+    @world waited an hour. A real program and a real pipe, because the
+    stand-ins above have no file descriptor and so cannot show it."""
+
+	# The program leaves a child holding its stdout and exits. It says the
+	# child's pid first, so the test can end it; 30 s is the child's own
+	# bound if the test cannot.
+	SCRIPT = "sleep 30 & echo held $!; echo 'Setting up foo (1.0) ...'; exit 3"
+
+	def started(self, script=None, **kw):
+		"""In a session of its own, so the child goes with its group."""
+		proc = subprocess.Popen(["sh", "-c", script or self.SCRIPT],
+		                        start_new_session=True, **kw)
+		self.addCleanup(proc.wait)
+		self.addCleanup(self.end_the_group, proc.pid)
+		if proc.stdout:
+			self.addCleanup(proc.stdout.close)
+		return proc
+
+	@staticmethod
+	def end_the_group(pgid):
+		try:
+			os.killpg(pgid, 15)
+		except ProcessLookupError:
+			pass
+
+	def end_the_child(self, text):
+		pid = int(re.search(r"held (\d+)", text)[1])
+		with open(f"/proc/{pid}/comm") as f:
+			if f.read().strip() == "sleep":
+				os.kill(pid, 15)
+
+	def test_stream_apt_returns_when_the_program_has_exited(self):
+		proc = self.started(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+		seen, out = [], io.StringIO()
+		began = time.monotonic()
+		with contextlib.redirect_stdout(out):
+			rc = em.stream_apt(proc, lambda l: seen.append(l) or True)
+		took = time.monotonic() - began
+		self.assertEqual(rc, 3)
+		self.assertIn("Setting up foo (1.0) ...", seen)
+		self.assertLess(took, em.EXITED_QUIET + 5)
+		self.assertIn("still held open by sleep (", out.getvalue())
+
+	def test_a_capture_returns_when_the_program_has_exited(self):
+		"""capture() under uninterrupted() is how the dpkg backend runs
+        dpkg --configure, which runs the same scripts."""
+		self.addCleanup(setattr, em, "_shield", em._shield)
+		em._shield = types.SimpleNamespace(asked=False, apt=None)
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			r = em.run(["sh", "-c", self.SCRIPT], capture_output=True)
+		self.end_the_child(r.stdout)
+		self.assertEqual(r.returncode, 3)
+		self.assertIn("Setting up foo", r.stdout)
+		self.assertEqual(r.stderr, "")
+		self.assertIn("still held open by sleep (", out.getvalue())
+
+	def test_output_after_the_exit_is_still_read(self):
+		"""What the child writes soon after the program exits is kept:
+        waiting stops only once the pipe has gone quiet."""
+		proc = self.started("(sleep 1; echo late; sleep 30) & exit 0",
+		                    stdout=subprocess.PIPE)
+		with contextlib.redirect_stdout(io.StringIO()):
+			lines = list(em.stream_lines(proc.stdout, proc))
+		self.assertEqual(lines, ["late"])
+
+	def test_nothing_is_said_when_the_pipe_closes(self):
+		proc = self.started("echo one; exit 0", stdout=subprocess.PIPE)
+		out = io.StringIO()
+		with contextlib.redirect_stdout(out):
+			self.assertEqual(em.stream_apt(proc, lambda l: True), 0)
+		self.assertEqual(out.getvalue(), "")
+
+
 class TestParsedOutputIsNotTranslated(unittest.TestCase):
 	"""apt and dpkg translate their messages, and this file reads them.
 
