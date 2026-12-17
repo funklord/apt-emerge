@@ -6627,12 +6627,13 @@ UNMET_SHOWN = 20
 def apt_refusal(r):
 	"""Why apt refused, from a finished `apt-get` run. Its error line is
     "you have held broken packages" whatever is wrong; which packages, and
-    what each lacks, it lists on stdout. apt 3 explains itself in the error,
-    and then that list would say it twice."""
+    what each lacks, it lists on stdout. apt 3 numbers its reasons in the
+    error, and then that list would say it twice; on a system already broken
+    it has none to give, and only repeats itself there."""
 	said = (r.stderr or r.stdout).strip().replace("E: ", "")
 	m = re.search(r"^The following packages have unmet dependencies:\n"
 	              r"((?: .*\n?)+)", r.stdout or "", re.M)
-	if not m or not r.stderr or "additional context" in said:
+	if not m or not r.stderr or re.search(r"^ +1\. ", said, re.M):
 		return said
 	lines = m[1].rstrip().splitlines()
 	more = len(lines) - UNMET_SHOWN
@@ -7084,9 +7085,10 @@ class AptBackend:
 		# the names the user typed invites them to confirm a one-line removal
 		# that takes hundreds of packages -- removing libjpeg62-turbo on a
 		# desktop is 868 of them, and the merge runs with -y.
-		r = capture(["apt-get", "-s", "-qq", "remove"] + names)
+		r = capture(["apt-get", "-s", "-q", "remove"] + names,
+		            env=parse_env())
 		if r.returncode != 0:
-			eerror((r.stderr or r.stdout).strip().replace("E: ", ""))
+			eerror(apt_refusal(r) + resume_hint())
 			sys.exit(1)
 		removals = apt_removals(r.stdout, self._installed_version)
 		# Same guard the dpkg backend applies: an unmerge that takes
@@ -7150,12 +7152,12 @@ class AptBackend:
 		        if n != name]
 
 	def depclean_candidates(self):
-		r = capture(["apt-get", "-s", "-qq", "autoremove"])
+		r = capture(["apt-get", "-s", "-q", "autoremove"], env=parse_env())
 		if r.returncode != 0:
 			# A system apt cannot reason about is not a clean one, which is
 			# how an empty list would read.
 			calc_deps_done(ok=False)
-			eerror((r.stderr or r.stdout).strip().replace("E: ", ""))
+			eerror(apt_refusal(r) + resume_hint())
 			sys.exit(1)
 		removals = apt_removals(r.stdout, self._installed_version)
 		self._depclean = True
@@ -7295,7 +7297,8 @@ class AptBackend:
 		# build dependencies appear as [binary], the way Portage shows binpkgs
 		seen = {m[0] for m in merges}
 		for a in atoms:
-			r = capture(["apt-get", "-s", "-q", "build-dep", a])
+			r = capture(["apt-get", "-s", "-q", "build-dep", a],
+			            env=parse_env())
 			if r.returncode != 0:
 				raise RuntimeError(apt_refusal(r))
 			self.removals += [

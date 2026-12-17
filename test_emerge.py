@@ -3750,8 +3750,15 @@ class TestAptRefusal(unittest.TestCase):
 
 	def test_apt_3_is_not_said_twice(self):
 		said = self.said(self.OUT, self.HELD + "E: The following information "
-		                 "from --solver 3.0 may provide additional context:\n")
-		self.assertNotIn("postfix", said)
+		                 "from --solver 3.0 may provide additional context:\n"
+		                 "   1. postfix:amd64=1 is selected for install\n")
+		self.assertNotIn("libc6", said)
+
+	def test_apt_3_with_no_reason_to_give_still_names_them(self):
+		said = self.said(self.OUT, self.HELD + "E: The following information "
+		                 "from --solver 3.0 may provide additional context:\n"
+		                 "   Unmet dependencies.\n")
+		self.assertIn(" postfix : Depends: libc6", said)
 
 	def test_a_long_list_is_cut_and_says_so(self):
 		said = self.said("The following packages have unmet dependencies:\n"

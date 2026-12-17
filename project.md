@@ -3005,8 +3005,9 @@ The same report had two more:
   planned 1421, and nothing named the packages that break. **They are
   named since 2026-12-17**: apt lists them on stdout, "The following
   packages have unmet dependencies", and emerge quoted stderr alone
-  (`apt_refusal()`). apt 3 explains itself on stderr, so there the list is
-  not repeated. Not tried against that machine's own failure, which is past.
+  (`apt_refusal()`). apt 3 gives numbered reasons on stderr, and then the
+  list is not repeated; on a system already broken it gives none, and the
+  list is there. `--depclean` and `-C` quote it too, and name `--resume`. Not tried against that machine's own failure, which is past.
 - A plan that removes a selected package is refused without `-a`, and
   there was said to be no non-interactive way to accept a plan already
   reviewed with `-p`. **There is, so no flag** (2026-12-17): `-a` reads
