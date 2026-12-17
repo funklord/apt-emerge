@@ -1173,13 +1173,17 @@ class AptBackendEndToEnd(Narrated):
 			self.assertNotIn("would go DOWN", "\n".join(self.narration))
 
 	def test_a_release_pinned_above_1000_replaces_a_newer_version(self):
-		"""apt plans that downgrade by itself and then refuses it under -y."""
-		self.make_deb("emtest-app", "2.0")
+		"""apt plans that downgrade by itself and then refuses it under -y.
+
+        2.0.10 and not 2.0: apt knows its cache is stale by the size and the
+        second of the status file, and CI puts the newer one back within a
+        second of the merge."""
+		self.make_deb("emtest-app", "2.0.10")
 		self.publish()
 		self.m = self.load()
 		self.emerge("emtest-app")
 		newer = os.path.join(self.dir, "newer.deb")
-		os.rename(os.path.join(self.repo, "emtest-app_2.0_all.deb"), newer)
+		os.rename(os.path.join(self.repo, "emtest-app_2.0.10_all.deb"), newer)
 		self.make_deb("emtest-app", "1.0")
 		self.publish()
 		pin = os.path.join(self.dir, "etc", "preferences")
@@ -1192,7 +1196,7 @@ class AptBackendEndToEnd(Narrated):
 				self.narration.clear()
 				self.emerge(*how)
 				self.assertEqual(self.installed(), {"emtest-app": "1.0"})
-				self.assertIn("emtest-app (2.0 to 1.0)",
+				self.assertIn("emtest-app (2.0.10 to 1.0)",
 				              "\n".join(self.narration))
 			r = self.sh("dpkg", f"--root={self.sysroot}", "--force-not-root",
 			            "-i", newer)
