@@ -1167,6 +1167,29 @@ class AptBackendEndToEnd(Narrated):
 			self.emerge("emtest-app=1.0")
 			self.assertEqual(self.installed(), {"emtest-app": "1.0"})
 
+	def test_a_release_pinned_above_1000_replaces_a_newer_version(self):
+		"""apt plans that downgrade by itself and then refuses it under -y."""
+		self.make_deb("emtest-app", "2.0")
+		self.publish()
+		self.m = self.load()
+		self.emerge("emtest-app")
+		newer = os.path.join(self.dir, "newer.deb")
+		os.rename(os.path.join(self.repo, "emtest-app_2.0_all.deb"), newer)
+		self.make_deb("emtest-app", "1.0")
+		self.publish()
+		pin = os.path.join(self.dir, "etc", "preferences")
+		with open(pin, "w") as f:
+			f.write('Package: *\nPin: origin ""\nPin-Priority: 1001\n')
+		# the list load() handed out, so it reaches the apt runs to come
+		self.apt_opts += ["-o", f"Dir::Etc::preferences={pin}"]
+		for how in (["-uD", "@world"], ["-u", "emtest-app"]):
+			with self.subTest(how):
+				self.emerge(*how)
+				self.assertEqual(self.installed(), {"emtest-app": "1.0"})
+			r = self.sh("dpkg", f"--root={self.sysroot}", "--force-not-root",
+			            "-i", newer)
+			self.assertEqual(r.returncode, 0, r.stderr)
+
 	def test_purge_takes_what_a_removal_leaves(self):
 		for name in ("emtest-a", "emtest-b", "emtest-c"):
 			conf = os.path.join(self.dir, "build", f"{name}_1.0")

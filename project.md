@@ -3001,6 +3001,16 @@ The same report has two more, not fixed:
   `-p`; `--deselect` per package is the way there is. Open: whether a
   flag is worth it, since the guard is this program's own, not Portage's.
 
+### A downgrade apt planned and then refused (2026-12-17)
+
+debrepo pins its packages at 1001, so apt plans to replace a newer installed
+version with ours, and `emerge -uD @world` listed it as D and exited 100:
+under `-y` apt wants `--allow-downgrades` for what its own simulation
+planned (reported from debrepo, 2026-12-15). emerge passed it only for an
+atom typed with a version. It goes in now wherever the simulation takes
+something down, a build's dependencies included: apt does so by itself only
+for a pin above 1000, which is the admin asking for it.
+
 ### A daemon held apt's output and emerge waited for it (2026-12-15)
 
 Reported from ~/claude (funklapthai and acemagic-s1, Devuan 6, 1.12-002):

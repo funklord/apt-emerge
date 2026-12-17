@@ -6562,6 +6562,27 @@ def apt_removals(simulation, version_of):
 			out.append((name, m[4] or version_of(name) or "?"))
 	return [(n, v) for n, v in out if n not in back]
 
+def apt_installs(simulation, version_of):
+	"""[(name, new, old)] for what an `apt-get -s` run would install, named
+    as arch_name() does."""
+	out = []
+	for line in simulation.splitlines():
+		m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ",
+		             line)
+		if m:
+			name = arch_name(m[1], m[2])
+			out.append((name, m[4], m[3] or version_of(name)))
+	return out
+
+def downgrade_consent(installs):
+	"""The apt argument for a plan that takes something down: without it
+    apt refuses under -y what its own simulation planned. It does so for a
+    release pinned above 1000 in /etc/apt/preferences, which is the admin
+    asking for that version whatever is installed."""
+	return (["--allow-downgrades"]
+	        if any(old and vercmp(new, old) < 0 for _, new, old in installs)
+	        else [])
+
 class AptBackend:
 	name = "apt"
 	exclude, onlydeps = (), False      # the merge options, set by main()
@@ -6779,15 +6800,9 @@ class AptBackend:
 			if m:
 				said += maybe_meant(m[1], self._names())
 			raise RuntimeError(said + resume_hint())
-		raw = []
-		for line in r.stdout.splitlines():
-			m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ",
-			             line)
-			if m:
-				name, old, new = arch_name(m[1], m[2]), m[3], m[4]
-				if old is None:
-					old = self._installed_version(name)
-				raw.append((name, new, old))
+		raw = apt_installs(r.stdout, self._installed_version)
+		if "--allow-downgrades" not in self._action:
+			self._action[1:1] = downgrade_consent(raw)
 		return r.stdout, raw
 
 	def resolve(self, targets, update=False, deep=False,
@@ -7209,13 +7224,11 @@ class AptBackend:
 			    gone for gone in apt_removals(r.stdout,
 			                                  self._installed_version)
 			    if gone not in self.removals]
-			for line in r.stdout.splitlines():
-				m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[([^\]]+)\])? \((\S+) ", line)
-				dep = m and arch_name(m[1], m[2])
-				if m and dep not in seen:
+			for dep, new, old in apt_installs(r.stdout,
+			                                  self._installed_version):
+				if dep not in seen:
 					seen.add(dep)
-					merges.append((dep, m[4], m[3],
-					               0, "binary", ""))
+					merges.append((dep, new, old, 0, "binary", ""))
 		sizes = self._sizes(sorted(seen))
 		return [(n, nv, ov, sizes.get(n, 0) if k == "binary" else 0, k, u)
 		        for n, nv, ov, _, k, u in merges]
@@ -7360,8 +7373,12 @@ class AptBackend:
 		put to the user first -- build-dep takes away one -dev package to
 		install another, and a pypi- or cargo- build's dependencies are
 		known only once its source is unpacked, after the plan was shown."""
+		args = list(args)
 		sim = capture(["apt-get", "-s", "-qq", *args])
 		if sim.returncode == 0:
+			if "--allow-downgrades" not in args:
+				args += downgrade_consent(
+				    apt_installs(sim.stdout, self._installed_version))
 			show_removals(self, [
 			    (n, v) for n, v in
 			    apt_removals(sim.stdout, self._installed_version)
