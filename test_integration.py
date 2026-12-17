@@ -1242,6 +1242,9 @@ class AptBackendEndToEnd(Narrated):
 		self.emerge("-C", "emtest-a")
 		self.assertIn("emtest-a.conf", os.listdir(etc))
 		self.assertEqual(self.m.leftover_config(), {"emtest-a": "1.0"})
+		with self.assertRaises(SystemExit):
+			self.emerge("-C", "emtest-a")
+		self.assertIn("--purge takes them", "\n".join(self.narration))
 		self.emerge("-C", "--purge", "emtest-a", "emtest-b")
 		self.assertEqual(os.listdir(etc), ["emtest-c.conf"])
 		self.emerge("--depclean", "--purge")

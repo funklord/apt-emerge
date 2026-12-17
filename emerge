@@ -4084,7 +4084,8 @@ def removals_need_consent(removals, selected):
 	if not chosen:
 		return []
 	return [f"This would remove {', '.join(chosen)}, which you selected.",
-	        "Use -a to confirm it, or --deselect what may go."]
+	        "Use -a to confirm it (a script answers with `yes | emerge -a ...`), "
+	        "or --deselect what may go."]
 
 def _biggest(pattern):
 	return max((os.path.getsize(p) for p in glob.glob(pattern)
@@ -6228,12 +6229,12 @@ class DpkgBackend:
 		inst = installed_state()
 		self._warn_multiarch()
 		removals = []
-		left = leftover_config() if self.purge else {}
+		left = leftover_config()
 		for t in targets:
-			if t not in inst and t in left:
+			if t not in inst and t in left and self.purge:
 				removals.append((t, left[t])); continue
 			if t not in inst:
-				ewarn(f"{t} is not installed; skipping."); continue
+				ewarn(skipped_unmerge(t, left)); continue
 			if t in MULTIARCH_INSTANCES:
 				# dpkg refuses this itself -- "ambiguous package name 'libfoo'
 				# with more than one installed instance" -- but only after the
@@ -7030,13 +7031,13 @@ class AptBackend:
 	def unmerge_candidates(self, targets, opts):
 		inst = installed_state()
 		names = []
-		left, gone = leftover_config() if self.purge else {}, []
+		left, gone = leftover_config(), []
 		for t in targets:
 			name = installed_as(t, inst)
-			if name is None and t in left:
+			if name is None and t in left and self.purge:
 				gone.append((t, left[t])); continue
 			if name is None:
-				ewarn(f"{t} is not installed; skipping.")
+				ewarn(skipped_unmerge(t, left))
 				continue
 			if is_protected(inst[bare(name)]):
 				eerror(f"{t} is Essential/required; refusing to unmerge.")
@@ -10310,6 +10311,13 @@ def leftover_config():
 		        st.get("Version", "?") for st in parse_stanzas(f.read())
 		        if st.get("Status", "").split()[-1:] == ["config-files"]}
 
+def skipped_unmerge(name, left):
+	"""What -C says of a package that is not installed; `left` is
+    leftover_config()'s answer."""
+	return (f"{name} is already removed, only its configuration files are "
+	        f"left; --purge takes them." if name in left
+	        else f"{name} is not installed; skipping.")
+
 def superseded(directory, everything=False):
 	"""[(path, size)] of what --eclean takes from one of our own cache
     directories: every package file but the newest of its name and
@@ -10735,11 +10743,17 @@ def main(argv):
 			    be.identify(p, inst) for p in pkgs) if n))
 			names, kept = depclean_named(inst, here, be.takes_along)
 			calc_deps_done()
+			left, gone = leftover_config(), []
 			for p in pkgs:
-				if not be.identify(p, inst):
-					ewarn(f"{p} is not installed; skipping.")
-			if not here:
+				if be.identify(p, inst):
+					continue
+				if be.purge and p in left:
+					gone.append(p)
+				else:
+					ewarn(skipped_unmerge(p, left))
+			if not here + gone:
 				sys.exit(1)
+			names += gone
 			removals = be.unmerge_candidates(names, opts) if names else []
 		else:
 			removals = be.depclean_candidates()

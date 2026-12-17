@@ -3000,9 +3000,10 @@ The same report had two more:
   (`apt_refusal()`). apt 3 explains itself on stderr, so there the list is
   not repeated. Not tried against that machine's own failure, which is past.
 - A plan that removes a selected package is refused without `-a`, and
-  there is no non-interactive way to accept a plan already reviewed with
-  `-p`; `--deselect` per package is the way there is. Open: whether a
-  flag is worth it, since the guard is this program's own, not Portage's.
+  there was said to be no non-interactive way to accept a plan already
+  reviewed with `-p`. **There is, so no flag** (2026-12-17): `-a` reads
+  stdin, whatever it is, and `yes | emerge -a ...` answers it. The refusal
+  says so now.
 
 ### A downgrade apt planned and then refused (2026-12-17)
 
