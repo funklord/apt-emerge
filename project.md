@@ -3024,7 +3024,10 @@ under `-y` apt wants `--allow-downgrades` for what its own simulation
 planned (reported from debrepo, 2026-12-15). emerge passed it only for an
 atom typed with a version. It goes in now wherever the simulation takes
 something down, a build's dependencies included: apt does so by itself only
-for a pin above 1000, which is the admin asking for it.
+for a pin above 1000, which is the admin asking for it. The refusal had also
+been the only guard: on acemagic-s1, with lists a day old, `-uD @world`
+planned 12 downgrades of builds installed by hand. So `downgrade_notice()`
+names each one, without `-p` or `-a` too, as removals are.
 
 ### Recommends can be left out (2026-12-17)
 

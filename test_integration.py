@@ -1167,8 +1167,10 @@ class AptBackendEndToEnd(Narrated):
 		with self.subTest("and one below what is installed is a downgrade"):
 			self.emerge("emtest-app")
 			self.assertEqual(self.installed(), {"emtest-app": "2.0"})
+			self.narration.clear()
 			self.emerge("emtest-app=1.0")
 			self.assertEqual(self.installed(), {"emtest-app": "1.0"})
+			self.assertNotIn("would go DOWN", "\n".join(self.narration))
 
 	def test_a_release_pinned_above_1000_replaces_a_newer_version(self):
 		"""apt plans that downgrade by itself and then refuses it under -y."""
@@ -1187,8 +1189,11 @@ class AptBackendEndToEnd(Narrated):
 		self.apt_opts += ["-o", f"Dir::Etc::preferences={pin}"]
 		for how in (["-uD", "@world"], ["-u", "emtest-app"]):
 			with self.subTest(how):
+				self.narration.clear()
 				self.emerge(*how)
 				self.assertEqual(self.installed(), {"emtest-app": "1.0"})
+				self.assertIn("emtest-app (2.0 to 1.0)",
+				              "\n".join(self.narration))
 			r = self.sh("dpkg", f"--root={self.sysroot}", "--force-not-root",
 			            "-i", newer)
 			self.assertEqual(r.returncode, 0, r.stderr)

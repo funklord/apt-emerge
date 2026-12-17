@@ -4198,6 +4198,22 @@ def show_removals(be, removals, opts, about_to_ask=False):
 			sys.exit(1)
 	be.agreed |= {n for n, _ in removals}
 
+def downgrade_notice(merges, atoms):
+	"""Name what goes down to an older version without having been asked to
+    by one typed out. Like a removal it is said without -p, -a or -v too: a
+    repository pinned above 1000 does it to a newer build installed by hand,
+    and to every one of them where the package lists are old."""
+	typed = {atom_name(a) for a in atoms if atom_name(a) != a}
+	down = [f"{name} ({old} to {new})" for name, new, old, *_ in merges
+	        if old and vercmp(new, old) < 0 and name not in typed]
+	if down:
+		print()
+		ewarn(f"{len(down)} package(s) would go DOWN to an older version"
+		      + (":" if any(a.endswith(".deb") for a in atoms)
+		         else ", as a pin in /etc/apt/preferences asks:"))
+		for line in down:
+			ewarn("  " + line)
+
 def print_unmerge_list(removals, requested=None):
 	"""removals: [(name, version)] -- everything that will actually go.
 
@@ -11096,6 +11112,8 @@ def _finish_merge(be, merges, pkgs, opts):
 		print()
 		update_notes(be, opts["deep"])
 	if not opts["fetchonly"]:
+		if be.name == "apt":
+			downgrade_notice(merges, pkgs)
 		show_removals(be, removals, opts, about_to_ask=True)
 	archive = merges[:len(merges) - len(pypi)]
 	check_space(be, archive, removals, opts)
