@@ -3712,6 +3712,7 @@ class TestAptOrigins(unittest.TestCase):
 		    "Inst openvpn (2.6 Debian:13.1/stable, Debian-Security:13/s "
 		    "[amd64]) []\n"
 		    "Inst local (1 [all])\n"
+		    "Inst unlabelled (1 trixie [all])\n"
 		    "Conf snurra (0.28 debrepo:excalibur [amd64])\n"),
 		    {"snurra": "debrepo", "tdm": "Trinity-Desktop-Environment",
 		     "openvpn": "Debian"})
@@ -4955,7 +4956,7 @@ class TestReleaseRanks(unittest.TestCase):
 		return {m[0]: m[1] for m in be.resolve(list(atoms), **kw)}
 
 	def test_the_publisher_is_kept_with_the_release(self):
-		self.tree("ours", "Origin: My Own Repo\nSuite: main\n", mine="1")
+		self.tree("ours", "Origin: x\nLabel: My Own Repo\nSuite: main\n", mine="1")
 		be = self.mod.DpkgBackend(pretend=True)
 		be.resolve(["mine", "vpn"])
 		self.assertEqual(be.origins, {"mine": "My-Own-Repo", "vpn": ""})

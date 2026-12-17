@@ -355,7 +355,9 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).
 - `-pv` names who publishes each package, `snurra-0.28::debrepo`
   (2026-12-17), in Portage's place for the repository. It is the Release
-  file's Origin, not the suite: debrepo's suite is Devuan's codename, and
+  file's Label, which is what apt's simulation prints, and not the suite or
+  the Origin: Debian's security updates have Debian's Origin and a Label of
+  their own, and debrepo's suite is Devuan's codename, and
   the question, asked 145 times of `apt-cache policy` in twelve days of
   sessions here, is whose package this is. So what is shown is not always
   what `pkg::release` takes, which is a suite or codename, as apt's is.

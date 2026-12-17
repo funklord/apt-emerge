@@ -3860,7 +3860,7 @@ INDEX_FIELDS = frozenset((
     "Package", "Version", "Architecture", "Source", "Essential", "Priority",
     "Depends", "Pre-Depends", "Provides", "Conflicts", "Breaks", "Replaces",
     "Filename", "Size", "SHA256", "Installed-Size", "Description",
-    "X-Emerge-Priority", "X-Emerge-Suites", "X-Emerge-Origin"))
+    "X-Emerge-Priority", "X-Emerge-Suites", "X-Emerge-Label"))
 
 def index_stanzas(lines):
 	"""The stanzas of a Packages index, from its lines one at a time and with
@@ -5197,19 +5197,19 @@ def release_header(text, suite):
 	for line in (text or "").splitlines():
 		key, colon, value = line.partition(":")
 		if colon and key in ("Suite", "Codename", "NotAutomatic",
-		                     "ButAutomaticUpgrades", "Origin"):
+		                     "ButAutomaticUpgrades", "Label"):
 			fields[key] = value.strip()
 	priority = 500
 	if fields.get("NotAutomatic") == "yes":
 		priority = 100 if fields.get("ButAutomaticUpgrades") == "yes" else 1
 	names = {suite.strip("./"), fields.get("Suite", ""),
 	         fields.get("Codename", "")} - {""}
-	origin = repo_label(fields.get("Origin", ""))
-	if priority == 500 and not names and not origin:
+	label = repo_label(fields.get("Label", ""))
+	if priority == 500 and not names and not label:
 		return b""                      # a directory of .debs: nothing to say
 	return (f"X-Emerge-Priority: {priority}\n"
 	        f"X-Emerge-Suites: {' '.join(sorted(names))}\n"
-	        + (f"X-Emerge-Origin: {origin}\n" if origin else "")
+	        + (f"X-Emerge-Label: {label}\n" if label else "")
 	        + "\n").encode()
 
 def pick_candidate(by_priority, installed):
@@ -5528,7 +5528,7 @@ class DpkgBackend:
 					if "X-Emerge-Priority" in st:
 						priority = int(st["X-Emerge-Priority"])
 						suites = st.get("X-Emerge-Suites", "").split()
-						origin = st.get("X-Emerge-Origin", "")
+						origin = st.get("X-Emerge-Label", "")
 						continue
 					name = st.get("Package")
 					if not name or "Version" not in st:
@@ -6595,14 +6595,15 @@ def apt_installs(simulation, version_of):
 			out.append((name, m[4], m[3] or version_of(name)))
 	return out
 
-def repo_label(origin):
-	"""A Release file's Origin as one word: ::Debian-Backports."""
-	return "-".join(origin.split())
+def repo_label(label):
+	"""A Release file's Label as one word: ::Debian-Backports."""
+	return "-".join(label.split())
 
 def apt_origins(simulation):
 	"""{name: who publishes it} for what an `apt-get -s` run would install:
-    the Origin of the release, which is what tells a package of one's own
-    repository from the distribution's of the same name."""
+    the Label of the release, which is what apt prints, and tells a package
+    of one's own repository from the distribution's. Without one apt prints
+    the suite alone, and nothing is said here."""
 	out = {}
 	for line in simulation.splitlines():
 		m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[[^\]]+\])? "
