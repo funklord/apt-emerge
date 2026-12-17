@@ -1,3 +1,10 @@
+apt-emerge (1.13-002) unstable; urgency=medium
+
+  * Without apt, the pins in /etc/apt/preferences and preferences.d are
+    kept as well. Run `emerge --sync` once first.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 14:55:58 +0100
+
 apt-emerge (1.13-001) unstable; urgency=medium
 
   * What a merge takes down to an older version is named, without -p or -a
