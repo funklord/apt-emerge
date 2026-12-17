@@ -1,3 +1,18 @@
+apt-emerge (1.13) unstable; urgency=medium
+
+  * A downgrade apt plans by itself, for a repository pinned above 1000,
+    is carried out instead of refused.
+  * --no-install-recommends leaves out what packages only recommend, and
+    a plan that removes something says when that would avoid it.
+  * -pv names who publishes each package, as in snurra-0.28::debrepo.
+  * When apt refuses, the packages with unmet dependencies are named, not
+    only "held broken packages".
+  * -C says that --purge takes the configuration a removed package left,
+    and --depclean --purge takes it by name.
+  * Tab completes options, sets and package names in bash.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Thu, 17 Dec 2026 14:12:46 +0100
+
 apt-emerge (1.12-003) unstable; urgency=medium
 
   * A merge ends when apt has: a daemon a package's script started no
