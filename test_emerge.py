@@ -6730,6 +6730,37 @@ class TestPackaging(unittest.TestCase):
 		                 f"documented in --help but with no entry in "
 		                 f"emerge.1: {missing}")
 
+	def test_the_completion_offers_the_options_help_lists(self):
+		em = load()
+		offered = self.read("emerge.bash").split("options='")[1].split("'")[0]
+		offered = {o.rstrip("=") for o in offered.split()}
+		listed = set(re.findall(r"^   (?:-\w, )?(--[a-z-]+)", em.HELP, re.M))
+		self.assertGreater(len(listed), 30)
+		self.assertEqual(listed - offered - em.IGNORED_OPTS, set())
+		self.assertEqual({o for o in offered if o not in em.HELP}, set())
+
+	@unittest.skipUnless(shutil.which("bash"), "no bash")
+	def test_the_completion_completes(self):
+		"""Through bash itself, with apt and dpkg answering as functions."""
+		path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+		                    "emerge.bash")
+		script = (
+		    '. "$1"; shift; compopt() { :; }; type() { :; }\n'
+		    'apt-cache() { echo known; }\n'
+		    'dpkg-query() { echo "installed here"; '
+		    'echo "config-files gone"; }\n'
+		    'COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _emerge\n'
+		    'echo "${COMPREPLY[*]}"')
+		for words, want in (
+		    (["--no-v"], "--no-verify"), (["-uD", "@w"], "@world"),
+		    (["-av", "k"], "known"), (["-C", "h"], "here"),
+		    (["-p", "--depclean", "h"], "here"), ([""], "")):
+			with self.subTest(words):
+				r = subprocess.run(
+				    ["bash", "--norc", "-c", script, "bash", path, "emerge",
+				     *words], capture_output=True, text=True, timeout=30)
+				self.assertEqual((r.stdout.strip(), r.stderr), (want, ""))
+
 	def test_the_man_page_documents_no_option_the_script_rejects(self):
 		"""Drift in the other direction: an entry for a flag that was
         renamed or removed sends people to `unknown option: ...`."""

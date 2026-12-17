@@ -46,6 +46,7 @@ datarootdir?= $(prefix)/share
 mandir     ?= $(datarootdir)/man
 man1dir     = $(mandir)/man1
 docdir     ?= $(datarootdir)/doc/$(PACKAGE)
+compdir    ?= $(datarootdir)/bash-completion/completions
 
 INSTALL         = install
 INSTALL_PROGRAM = $(INSTALL) -m 755
@@ -202,9 +203,10 @@ version-check:
 
 install:
 	$(INSTALL) -d $(DESTDIR)$(bindir) $(DESTDIR)$(man1dir) \
-	              $(DESTDIR)$(docdir)
+	              $(DESTDIR)$(docdir) $(DESTDIR)$(compdir)
 	$(INSTALL_PROGRAM) emerge $(DESTDIR)$(bindir)/emerge
 	$(INSTALL_DATA) emerge.1 $(DESTDIR)$(man1dir)/emerge.1
+	$(INSTALL_DATA) emerge.bash $(DESTDIR)$(compdir)/emerge
 	$(INSTALL_DATA) README.md $(DESTDIR)$(docdir)/README.md
 	set -e; for a in $(ALIASES); do \
 		ln -sf emerge $(DESTDIR)$(bindir)/$$a; \
@@ -212,7 +214,8 @@ install:
 	done
 
 uninstall:
-	rm -f $(DESTDIR)$(bindir)/emerge $(DESTDIR)$(man1dir)/emerge.1
+	rm -f $(DESTDIR)$(bindir)/emerge $(DESTDIR)$(man1dir)/emerge.1 \
+	      $(DESTDIR)$(compdir)/emerge
 	set -e; for a in $(ALIASES); do \
 		rm -f $(DESTDIR)$(bindir)/$$a $(DESTDIR)$(man1dir)/$$a.1; \
 	done

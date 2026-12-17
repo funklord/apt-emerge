@@ -5,13 +5,14 @@ single stdlib-only Python 3 script. It speaks emerge's CLI dialect and paints
 Portage-style output, but drives real Debian tooling underneath.
 
 The shipped artifact is one file, `emerge`. Everything else is development
-scaffolding or packaging; only `emerge`, its man page and the docs are
-installed.
+scaffolding or packaging; only `emerge`, its man page, its bash completion
+and the docs are installed.
 
 | file | |
 |---|---|
 | `emerge` | the whole program; the only code that ships |
 | `emerge.1` | man page, hand-written, cross-checked against `--help` |
+| `emerge.bash` | bash completion: options, sets, package names; installed by the package, and nothing needs it |
 | `test_emerge.py` | unit tests |
 | `test_integration.py` | end-to-end against throwaway roots, real tools |
 | `Makefile` | `check`, `style`, `install`, `deb`, `clean`; owns the install list |
@@ -3007,7 +3008,8 @@ The same report had two more:
   packages have unmet dependencies", and emerge quoted stderr alone
   (`apt_refusal()`). apt 3 gives numbered reasons on stderr, and then the
   list is not repeated; on a system already broken it gives none, and the
-  list is there. `--depclean` and `-C` quote it too, and name `--resume`. Not tried against that machine's own failure, which is past.
+  list is there. `--depclean` and `-C` quote it too, and name `--resume`.
+  Not tried against that machine's own failure, which is past.
 - A plan that removes a selected package is refused without `-a`, and
   there was said to be no non-interactive way to accept a plan already
   reviewed with `-p`. **There is, so no flag** (2026-12-17): `-a` reads
