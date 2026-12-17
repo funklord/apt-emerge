@@ -6583,6 +6583,24 @@ def downgrade_consent(installs):
 	        if any(old and vercmp(new, old) < 0 for _, new, old in installs)
 	        else [])
 
+# How many lines of unmet dependencies a refusal quotes.
+UNMET_SHOWN = 20
+
+def apt_refusal(r):
+	"""Why apt refused, from a finished `apt-get` run. Its error line is
+    "you have held broken packages" whatever is wrong; which packages, and
+    what each lacks, it lists on stdout. apt 3 explains itself in the error,
+    and then that list would say it twice."""
+	said = (r.stderr or r.stdout).strip().replace("E: ", "")
+	m = re.search(r"^The following packages have unmet dependencies:\n"
+	              r"((?: .*\n?)+)", r.stdout or "", re.M)
+	if not m or not r.stderr or "additional context" in said:
+		return said
+	lines = m[1].rstrip().splitlines()
+	more = len(lines) - UNMET_SHOWN
+	return "\n".join([said, "Unmet dependencies:"] + lines[:UNMET_SHOWN]
+	                 + [f" ... and {more} more lines"] * (more > 0))
+
 class AptBackend:
 	name = "apt"
 	exclude, onlydeps = (), False      # the merge options, set by main()
@@ -6790,7 +6808,7 @@ class AptBackend:
 		            + self._action, env=parse_env())
 		self.left_out = kept_back(r.stdout)
 		if r.returncode != 0:
-			said = (r.stderr or r.stdout).strip().replace("E: ", "")
+			said = apt_refusal(r)
 			m = re.search(r"^Package (\S+) is a virtual package provided by:"
 			              r"\n((?:  .*\n)+)", r.stdout, re.M)
 			if m:
@@ -7216,10 +7234,9 @@ class AptBackend:
 		# build dependencies appear as [binary], the way Portage shows binpkgs
 		seen = {m[0] for m in merges}
 		for a in atoms:
-			r = capture(["apt-get", "-s", "-qq", "build-dep", a])
+			r = capture(["apt-get", "-s", "-q", "build-dep", a])
 			if r.returncode != 0:
-				raise RuntimeError((r.stderr or r.stdout).strip()
-				                   .replace("E: ", ""))
+				raise RuntimeError(apt_refusal(r))
 			self.removals += [
 			    gone for gone in apt_removals(r.stdout,
 			                                  self._installed_version)
@@ -7389,7 +7406,7 @@ class AptBackend:
 			             "-o", "Dpkg::Options::=--force-confdef", *args],
 			            env=dpkg_env())
 		if r.returncode != 0:
-			etool(r.stderr)
+			etool(apt_refusal(r))
 			efail(failure)
 			sys.exit(1)
 

@@ -3702,6 +3702,43 @@ class TestNduForeignArchitecture(unittest.TestCase):
 			self.assertEqual(be._action[2:], want)
 
 
+class TestAptRefusal(unittest.TestCase):
+	"""apt before 3 blames held packages for everything and lists the cause
+    on stdout; apt 3 gives it with the error."""
+
+	OUT = ("Reading package lists...\n"
+	       "The following packages have unmet dependencies:\n"
+	       " postfix : Depends: libc6 (>= 2.41) but 2.36-9 is to be installed\n"
+	       "           Breaks: exim4\n")
+	HELD = "E: Unable to correct problems, you have held broken packages.\n"
+
+	def said(self, stdout, stderr):
+		return load().apt_refusal(
+		    types.SimpleNamespace(stdout=stdout, stderr=stderr))
+
+	def test_the_packages_are_named(self):
+		said = self.said(self.OUT, self.HELD)
+		self.assertTrue(said.startswith("Unable to correct problems"), said)
+		self.assertIn(" postfix : Depends: libc6 (>= 2.41)", said)
+		self.assertIn("Breaks: exim4", said)
+		self.assertNotIn("Reading package lists", said)
+
+	def test_apt_3_is_not_said_twice(self):
+		said = self.said(self.OUT, self.HELD + "E: The following information "
+		                 "from --solver 3.0 may provide additional context:\n")
+		self.assertNotIn("postfix", said)
+
+	def test_a_long_list_is_cut_and_says_so(self):
+		said = self.said("The following packages have unmet dependencies:\n"
+		                 + " a : Depends: b\n" * 50, self.HELD)
+		self.assertEqual(said.count("Depends: b"), 20)
+		self.assertIn("30 more lines", said)
+
+	def test_any_other_error_is_as_apt_said_it(self):
+		self.assertEqual(self.said("", "E: Unable to locate package x\n"),
+		                 "Unable to locate package x")
+
+
 class TestSimulateKeeping(unittest.TestCase):
 	"""What apt adds to a --no-dep-upgrade plan gives way, in order."""
 

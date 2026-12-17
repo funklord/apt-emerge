@@ -1190,6 +1190,16 @@ class AptBackendEndToEnd(Narrated):
 			            "-i", newer)
 			self.assertEqual(r.returncode, 0, r.stderr)
 
+	def test_a_refusal_names_what_is_unmet(self):
+		self.make_deb("emtest-app", "1.0", depends="emtest-lib (>= 2)")
+		self.make_deb("emtest-lib", "1.0")
+		self.publish()
+		self.m = self.load()
+		be = self.m.AptBackend()
+		with self.assertRaises(RuntimeError) as e:
+			be.resolve(["emtest-app"])
+		self.assertIn("emtest-lib (>= 2)", str(e.exception))
+
 	def test_purge_takes_what_a_removal_leaves(self):
 		for name in ("emtest-a", "emtest-b", "emtest-c"):
 			conf = os.path.join(self.dir, "build", f"{name}_1.0")

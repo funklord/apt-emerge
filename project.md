@@ -2990,12 +2990,15 @@ world file after the merge. It is left out now. The machine was off when
 this was fixed, so the 11 names were not checked one by one against the
 simulation; 160 - 149 = 11 with equal installs is the evidence.
 
-The same report has two more, not fixed:
+The same report had two more:
 
 - `emerge -u @world` (`apt-get install` of the world set) failed with
   apt's "pkgProblemResolver generated breaks" where `apt-get upgrade`
-  planned 1421, and nothing named the packages that break. Saying which
-  would need apt's resolver debug output read; open.
+  planned 1421, and nothing named the packages that break. **They are
+  named since 2026-12-17**: apt lists them on stdout, "The following
+  packages have unmet dependencies", and emerge quoted stderr alone
+  (`apt_refusal()`). apt 3 explains itself on stderr, so there the list is
+  not repeated. Not tried against that machine's own failure, which is past.
 - A plan that removes a selected package is refused without `-a`, and
   there is no non-interactive way to accept a plan already reviewed with
   `-p`; `--deselect` per package is the way there is. Open: whether a
