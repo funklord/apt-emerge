@@ -96,6 +96,7 @@ import tempfile
 import time
 import types
 import urllib.error
+import urllib.parse
 import urllib.request
 import weakref
 
@@ -3860,7 +3861,8 @@ INDEX_FIELDS = frozenset((
     "Package", "Version", "Architecture", "Source", "Essential", "Priority",
     "Depends", "Pre-Depends", "Provides", "Conflicts", "Breaks", "Replaces",
     "Filename", "Size", "SHA256", "Installed-Size", "Description",
-    "X-Emerge-Priority", "X-Emerge-Suites", "X-Emerge-Label"))
+    "X-Emerge-Priority", "X-Emerge-Suites", "X-Emerge-Label",
+    "X-Emerge-Release"))
 
 def index_stanzas(lines):
 	"""The stanzas of a Packages index, from its lines one at a time and with
@@ -4201,7 +4203,7 @@ def show_removals(be, removals, opts, about_to_ask=False):
 def downgrade_notice(merges, atoms):
 	"""Name what goes down to an older version without having been asked to
     by one typed out. Like a removal it is said without -p, -a or -v too: a
-    repository pinned above 1000 does it to a newer build installed by hand,
+    repository pinned at 1000 or more does it to a newer build installed by hand,
     and to every one of them where the package lists are old."""
 	typed = {atom_name(a) for a in atoms if atom_name(a) != a}
 	down = [f"{name} ({old} to {new})" for name, new, old, *_ in merges
@@ -5204,16 +5206,18 @@ def depclean_named(inst, names, ask=None):
 		for name, who in users.items():
 			kept[plain.pop(name)] = who
 
-def release_header(text, suite):
+def release_header(text, suite, comp="", base=""):
 	"""The stanza --sync puts first in a tree file: how apt would rank the
     release it came from. `NotAutomatic: yes` is backports and experimental
     saying they are to be asked for; ButAutomaticUpgrades, that what came
-    from them goes on being upgraded from them."""
+    from them goes on being upgraded from them. X-Emerge-Release is what a
+    pin in /etc/apt/preferences can ask for, under apt's letters for it."""
 	fields = {}
 	for line in (text or "").splitlines():
 		key, colon, value = line.partition(":")
 		if colon and key in ("Suite", "Codename", "NotAutomatic",
-		                     "ButAutomaticUpgrades", "Label"):
+		                     "ButAutomaticUpgrades", "Label", "Origin",
+		                     "Version"):
 			fields[key] = value.strip()
 	priority = 500
 	if fields.get("NotAutomatic") == "yes":
@@ -5221,23 +5225,150 @@ def release_header(text, suite):
 	names = {suite.strip("./"), fields.get("Suite", ""),
 	         fields.get("Codename", "")} - {""}
 	label = repo_label(fields.get("Label", ""))
-	if priority == 500 and not names and not label:
+	asked = {"a": fields.get("Suite"), "n": fields.get("Codename"),
+	         "o": fields.get("Origin"), "l": fields.get("Label"),
+	         "v": fields.get("Version"), "c": comp,
+	         "h": urllib.parse.urlsplit(base).hostname}
+	asked = "\t".join(f"{k}={v}" for k, v in asked.items() if v)
+	if priority == 500 and not names and not asked:
 		return b""                      # a directory of .debs: nothing to say
 	return (f"X-Emerge-Priority: {priority}\n"
 	        f"X-Emerge-Suites: {' '.join(sorted(names))}\n"
 	        + (f"X-Emerge-Label: {label}\n" if label else "")
+	        + (f"X-Emerge-Release: {asked}\n" if asked else "")
 	        + "\n").encode()
 
-def pick_candidate(by_priority, installed):
+PREFERENCES = "/etc/apt/preferences"
+
+def pin_expression(want, have):
+	"""apt's way of comparing in a pin: /a regular expression/, or a glob,
+    neither minding case."""
+	if len(want) > 1 and want[0] == want[-1] == "/":
+		try:
+			return re.search(want[1:-1], have, re.I) is not None
+		except re.error:
+			return False
+	return fnmatch.fnmatchcase(have.lower(), want.lower())
+
+class AptPins:
+	"""/etc/apt/preferences and preferences.d, for the dpkg backend. Without
+    them a repository pinned above all others loses to the first higher
+    version, and a package pinned below zero is installed."""
+
+	def __init__(self):
+		self.general, self.named, self.globs = [], {}, []
+		paths = [PREFERENCES]
+		d = PREFERENCES + ".d"
+		# what apt reads of a .d directory
+		if os.path.isdir(d):
+			paths += [os.path.join(d, n) for n in sorted(os.listdir(d))
+			          if re.fullmatch(r"[A-Za-z0-9_-]+(\.pref)?", n)]
+		order = 0
+		for path in paths:
+			try:
+				with open(path, encoding="utf-8", errors="replace") as f:
+					text = "".join(l for l in f if not l.startswith("#"))
+			except OSError:
+				continue
+			for st in parse_stanzas(text):
+				kind, _, what = st.get("Pin", "").partition(" ")
+				try:
+					priority = int(st.get("Pin-Priority", ""))
+				except ValueError:
+					continue
+				if not priority or kind not in ("release", "origin", "version"):
+					continue
+				rule = (kind, what.strip(), priority)
+				for name in st.get("Package", "").split():
+					order += 1
+					self._add(name, (order,) + rule)
+
+	def _add(self, name, rule):
+		if name == "*":
+			self.general.append(rule)
+			return
+		if not name.startswith("/"):
+			source = "src:" * name.startswith("src:")
+			name, _, arch = name[len(source):].partition(":")
+			if arch not in ("", "any", native_arch("all")):
+				return
+			name = source + name
+		if re.search(r"[*?\[/]", name):
+			self.globs.append((name, rule))
+		else:
+			self.named.setdefault(name, []).append(rule)
+
+	@staticmethod
+	def _matches(kind, what, version, release):
+		if kind == "version":
+			return pin_expression(what, version)
+		now = release.get("a") == "now"
+		if kind == "origin":
+			return not now and pin_expression(what.strip('"'),
+			                                  release.get("h", ""))
+		asked = False
+		for part in what.split(","):
+			key, eq, want = part.strip().partition("=")
+			want = want.strip().strip('"')
+			if not eq:
+				# a bare word: a version if it begins with a digit
+				key, want = "v" if key[:1].isdigit() else "an", key
+			if key not in ("a", "n", "o", "l", "v", "c", "an") or not want:
+				continue                # apt passes over these
+			asked = True
+			if not any(pin_expression(want, release.get(k, "")) for k in key):
+				return False
+		# asking for nothing is, to apt, asking for what is installed
+		return asked or now
+
+	def of_release(self, release):
+		"""The priority `Package: *` gives a release, or None."""
+		return next((p for _, kind, what, p in self.general
+		             if kind != "version"
+		             and self._matches(kind, what, "", release)), None)
+
+	def rules(self, st):
+		"""The pins that name this package or its source, in order. They go
+        before any for a whole release."""
+		if not self.named and not self.globs:
+			return []
+		name = st["Package"]
+		source = "src:" + (st.get("Source", "").split() or [name])[0]
+		rules = self.named.get(name, []) + self.named.get(source, [])
+		for want, rule in self.globs:
+			have = name
+			if want.startswith("src:"):
+				want, have = want[4:], source[4:]
+			if pin_expression(want, have):
+				rules = rules + [rule]
+		return sorted(rules)
+
+	def of_version(self, rules, version, releases):
+		"""What `rules` give a version that all of `releases` carry: the
+        first that fits any of them, or None."""
+		return next((p for _, kind, what, p in rules
+		             if any(self._matches(kind, what, version, r)
+		                    for r in releases)), None)
+
+def pick_candidate(by_priority, installed, rank=100):
 	"""apt's candidate among `{priority: newest stanza}`: the highest
-    priority decides and not the version, what is installed counts as 100,
-    and nothing is downgraded to."""
-	ranked = sorted(by_priority, reverse=True)
-	if installed:
-		for p in ranked:
-			if p >= 100 and vercmp(by_priority[p]["Version"], installed) >= 0:
-				return by_priority[p]
-	return by_priority[ranked[0]]
+    priority decides and not the version, and what is installed takes part
+    with its own `rank`. Below 1000 nothing is downgraded to, and below zero
+    nothing is installed. Where the installed version stays, its own stanza
+    or an older one, which the resolver leaves alone; None where there is
+    no candidate at all."""
+	ranked = [p for p in sorted(by_priority, reverse=True) if p >= 0]
+	for p in ranked:
+		order = vercmp(by_priority[p]["Version"], installed) if installed else 1
+		if installed and (rank > p or rank == p and order < 0):
+			break
+		if p >= 1000 or order >= 0:
+			return by_priority[p]
+	for p in ranked:
+		order = vercmp(by_priority[p]["Version"], installed) if installed else 1
+		if order == 0 or order < 0 and p < 1000:
+			return by_priority[p]
+	return None
 
 class DpkgBackend:
 	name = "dpkg"
@@ -5498,7 +5629,9 @@ class DpkgBackend:
 						print(GREEN("done") +
 						      f" ({len(data) / 2**20:,.1f} MiB){mark}")
 				write_atomic(self._tree_file(base, suite, comp),
-				             (release_header(release, suite), data))
+				             (release_header(
+				                 release, suite, "" if flat else comp, base),
+				              data))
 				ok += 1
 				if flat:
 					break
@@ -5538,30 +5671,73 @@ class DpkgBackend:
 		allvers = {} if all_versions else None
 		if not self.pkgs or all_versions:
 			best = {}                  # name -> {priority: newest stanza}
+			inst = installed_state()
+			apt_pins, named = AptPins(), {}
+			here = {"a": "now"}        # apt's name for what is installed
+			ours = apt_pins.of_release(here)
+			ranks = dict.fromkeys(inst, 100 if ours is None else ours)
+
+			def offer(name, st, rank):
+				st["_priority"] = rank
+				mine = best.setdefault(name, {})
+				if rank not in mine or vercmp(
+				        st["Version"], mine[rank]["Version"]) > 0:
+					mine[rank] = st
+				if name in inst and st["Version"] == inst[name]["Version"]:
+					ranks[name] = max(ranks[name], rank)
+
 			for fn in os.listdir(TREE_DIR):
-				priority, suites, origin = 500, (), ""
+				priority, suites, origin, release = 500, (), "", {}
+				pinned = apt_pins.of_release(release)
 				for st in read_index(os.path.join(TREE_DIR, fn)):
 					if "X-Emerge-Priority" in st:
 						priority = int(st["X-Emerge-Priority"])
 						suites = st.get("X-Emerge-Suites", "").split()
 						origin = st.get("X-Emerge-Label", "")
+						release = dict(
+						    f.split("=", 1) for f in
+						    st.get("X-Emerge-Release", "").split("\t") if f)
+						pinned = apt_pins.of_release(release)
 						continue
 					name = st.get("Package")
 					if not name or "Version" not in st:
 						continue
-					st["_priority"], st["_suites"] = priority, suites
-					st["_origin"] = origin
+					rank = priority if pinned is None else pinned
+					st["_suites"], st["_origin"] = suites, origin
 					if allvers is not None:
 						allvers.setdefault(name, []).append(st)
-					mine = best.setdefault(name, {})
-					if priority not in mine or vercmp(
-					        st["Version"], mine[priority]["Version"]) > 0:
-						mine[priority] = st
+					rules = apt_pins.rules(st)
+					if rules:
+						# decided per version, once every release is read
+						named.setdefault(name, []).append(
+						    (st, rules, release, rank))
+					else:
+						offer(name, st, rank)
+			for name, found in named.items():
+				have = inst.get(name, {}).get("Version")
+				carried = {have: [here]} if have else {}
+				for st, _, release, _ in found:
+					carried.setdefault(st["Version"], []).append(release)
+				for st, rules, _, rank in found:
+					own = apt_pins.of_version(rules, st["Version"],
+					                          carried[st["Version"]])
+					offer(name, st, rank if own is None else own)
+			for name, st in inst.items():
+				have = st["Version"]
+				own = apt_pins.of_version(
+				    apt_pins.rules(st), have,
+				    [here] + [release for other, _, release, _
+				              in named.get(name, ())
+				              if other["Version"] == have])
+				if own is not None:
+					ranks[name] = own
 			if not self.pkgs:
-				inst = installed_state()
 				for name, by in best.items():
-					self.pkgs[name] = pick_candidate(
-					    by, inst.get(name, {}).get("Version"))
+					chosen = pick_candidate(
+					    by, inst.get(name, {}).get("Version"),
+					    ranks.get(name, 100))
+					if chosen:
+						self.pkgs[name] = chosen
 				for name, st in self.pkgs.items():
 					for clauses in parse_depends(st.get("Provides", "")):
 						for (v, _, ver) in clauses:
@@ -5944,7 +6120,7 @@ class DpkgBackend:
 			iv = inst.get(t, {}).get("Version")
 			if iv and st is not None:
 				r = vercmp(st["Version"], iv)
-				if r < 0 and t not in pins:
+				if r < 0 and t not in pins and st.get("_priority", 0) < 1000:
 					continue                # repo older than installed
 				if r == 0:
 					if update:              # -u: skip up-to-date
@@ -6631,7 +6807,7 @@ def apt_origins(simulation):
 def downgrade_consent(installs):
 	"""The apt argument for a plan that takes something down: without it
     apt refuses under -y what its own simulation planned. It does so for a
-    release pinned above 1000 in /etc/apt/preferences, which is the admin
+    release pinned at 1000 or more in /etc/apt/preferences, which is the admin
     asking for that version whatever is installed."""
 	return (["--allow-downgrades"]
 	        if any(old and vercmp(new, old) < 0 for _, new, old in installs)
@@ -11112,8 +11288,7 @@ def _finish_merge(be, merges, pkgs, opts):
 		print()
 		update_notes(be, opts["deep"])
 	if not opts["fetchonly"]:
-		if be.name == "apt":
-			downgrade_notice(merges, pkgs)
+		downgrade_notice(merges, pkgs)
 		show_removals(be, removals, opts, about_to_ask=True)
 	archive = merges[:len(merges) - len(pypi)]
 	check_space(be, archive, removals, opts)

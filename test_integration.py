@@ -242,6 +242,7 @@ class DpkgBackendEndToEnd(Narrated):
 
 		m.LIB_DIR = os.path.join(self.state, "lib")
 		m.TREE_DIR = os.path.join(self.state, "tree")
+		m.PREFERENCES = m.TREE_DIR + "-preferences"
 		m.WORLD = os.path.join(self.state, "lib", "world")
 		m.DISTFILES = os.path.join(self.state, "distfiles")
 		m.BINPKGS = os.path.join(self.state, "binpkgs")
@@ -1443,6 +1444,7 @@ class AptlessHttpEndToEnd(Narrated):
 		loader.exec_module(m)
 		m.LIB_DIR = os.path.join(self.state, "lib")
 		m.TREE_DIR = os.path.join(self.state, "tree")
+		m.PREFERENCES = m.TREE_DIR + "-preferences"
 		m.WORLD = os.path.join(self.state, "lib", "world")
 		m.DISTFILES = os.path.join(self.state, "distfiles")
 		m.STATUS = os.path.join(self.sysroot, "var/lib/dpkg/status")
@@ -1534,7 +1536,10 @@ class AptlessHttpEndToEnd(Narrated):
 		files = os.listdir(self.m.TREE_DIR)
 		self.assertTrue(files, "sync wrote no index")
 		with open(os.path.join(self.m.TREE_DIR, files[0])) as f:
-			return f.read()
+			header, _, index = f.read().partition("\n\n")
+		self.assertIn("X-Emerge-Release: ", header)
+		self.assertIn("h=127.0.0.1", header)
+		return index
 
 	def world(self):
 		try:
@@ -2464,6 +2469,7 @@ class SignatureVerificationEndToEnd(Narrated):
 		m = importlib.util.module_from_spec(spec)
 		loader.exec_module(m)
 		m.TREE_DIR = os.path.join(self.dir, "tree")
+		m.PREFERENCES = m.TREE_DIR + "-preferences"
 		m.LIB_DIR = os.path.join(self.dir, "lib")
 		m.WORLD = os.path.join(self.dir, "lib", "world")
 		m.TRUSTED_DIR = self.trusted

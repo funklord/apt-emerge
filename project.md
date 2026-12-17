@@ -3123,8 +3123,22 @@ same under `--no-dep-upgrade`, `apt-cache show` listing versions and not
 their releases. `--sync` writes the release's rank and names as a first
 stanza of its tree file, which older code skips as nameless, and
 `pick_candidate()` follows apt: priority before version, what is installed
-counting as 100, never a downgrade. `/etc/apt/preferences` is still not read
-on the dpkg backend.
+counting as 100, never a downgrade.
+
+**`/etc/apt/preferences` is read on the dpkg backend too** (2026-12-17,
+`AptPins`). Without it our own repository, pinned at 1001, lost to the first
+higher version, and what was pinned below zero was installed. The rules were
+taken from apt 3.0.3's answers and not from its manual, over random
+preference files until `apt-cache policy` and the backend named the same
+candidate for each package. What that taught: a downgrade needs 1000, not
+more than 1000; a pin that names a package is decided per version, over every
+release that has it; the first fitting entry wins; and one that asks for
+nothing apt knows (`release x=1`) matches the installed version alone. A
+tree file says what a pin can ask for from the next `--sync` on.
+A source whose Release file is not verified has none of its claims kept
+(`--no-verify` aside), so
+only an `origin` or `version` pin reaches it: taken at its word, it could
+call itself debrepo and be pinned at 1001.
 
 **Another release is `pkg::release`**, Portage's repository syntax, or apt's
 `pkg/release` where the sources name that release, since `cat/pkg` is

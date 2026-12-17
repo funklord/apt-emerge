@@ -134,6 +134,7 @@ def load():
 	mod.LIB_DIR = os.path.join(scratch, "lib")
 	mod.TREE_DIR = os.path.join(scratch, "lib", "tree")
 	mod.WORLD = os.path.join(scratch, "lib", "world")
+	mod.PREFERENCES = os.path.join(scratch, "preferences")
 	mod.DISTFILES = os.path.join(scratch, "distfiles")
 	mod.BINPKGS = os.path.join(scratch, "binpkgs")
 	mod.PORTAGE_TMPDIR = os.path.join(scratch, "portage")
@@ -4972,6 +4973,75 @@ class TestReleaseRanks(unittest.TestCase):
 		self.assertEqual(self.plan("vpn"), {"vpn": "2.6"})
 		self.assertEqual(self.plan("vpn", no_dep_upgrade=True),
 		                 {"vpn": "2.6"})
+
+	def pin(self, *rules):
+		self.mod.PREFERENCES = self.mod.TREE_DIR + "-preferences"
+		with open(self.mod.PREFERENCES, "w") as f:
+			f.write("\n".join(f"Package: {p}\nPin: {how}\nPin-Priority: {n}\n"
+			                  for p, how, n in rules))
+
+	def test_a_repository_pinned_above_all_wins_and_downgrades(self):
+		self.tree("ours", "Label: debrepo\nOrigin: debrepo\n", vpn="2.0")
+		self.assertEqual(self.plan("vpn"), {"vpn": "2.6"})
+		self.install(vpn="2.6")
+		self.assertEqual(self.plan("vpn", update=True), {})
+		self.pin(("*", "release o=debrepo", 1001))
+		self.assertEqual(self.plan("vpn", update=True), {"vpn": "2.0"})
+		self.pin(("*", "release o=debrepo", 999))
+		self.assertEqual(self.plan("vpn", update=True), {})
+
+	def test_a_package_pinned_below_zero_is_not_installed(self):
+		self.pin(("tool", "release a=stable", -1))
+		with self.assertRaisesRegex(RuntimeError, "no packages to satisfy"):
+			self.plan("tool")
+		self.install(tool="4")
+		with self.assertRaisesRegex(RuntimeError, "no packages to satisfy"):
+			self.plan("tool", update=True)
+
+	def test_what_a_pin_can_ask_for(self):
+		"""The answers are apt 3.0.3's, from `apt-cache policy` over the same
+        rules; 3200 random preference files agreed (2026-12-17)."""
+		self.mod.native_arch = lambda default="": "amd64"
+		trixie = dict(a="stable", n="trixie", o="Debian", l="Debian", v="13.1",
+		              c="main", h="127.0.0.1")
+		now = {"a": "now"}
+		st = {"Package": "bar", "Version": "2.0", "Source": "srcpkg (9)"}
+		for package, how, there, here in (
+		    ("bar", "release n=trixie", True, False),
+		    ("bar", "release a=STABLE", True, False),
+		    ("bar", "release trix*", True, False),
+		    ("bar", "release 13.1", True, False),
+		    ("bar", "release v=13", False, False),
+		    ("bar", "release v=13*", True, False),
+		    ("bar", "release n=/^tri/,c=main", True, False),
+		    ("bar", "release o=Debian, c=contrib", False, False),
+		    ("bar", "release x=1", False, True),
+		    ("bar", "release *", True, True),
+		    ("bar", 'origin "127.0.0.1"', True, False),
+		    ("bar", 'origin ""', False, False),
+		    ("bar", "version 2*", True, True),
+		    ("bar", "version 2", False, False),
+		    ("?ar", "version *", True, True),
+		    ("/^ba/", "version *", True, True),
+		    ("src:src*", "version *", True, True),
+		    ("bar:any", "version *", True, True),
+		    ("bar:i386", "version *", False, False),
+		    ("foo bar", "version *", True, True)):
+			with self.subTest(f"{package}: {how}"):
+				self.pin((package, how, 7))
+				pins = self.mod.AptPins()
+				self.assertEqual(
+				    [pins.of_version(pins.rules(st), "2.0", [r]) == 7
+				     for r in (trixie, now)], [there, here])
+
+	def test_the_first_pin_that_fits_decides(self):
+		self.pin(("tool", "version 9", 1), ("to*", "version 5", 2),
+		         ("tool", "version 5", 3), ("*", "release a=stable", 4),
+		         ("*", "release n=trixie", 5))
+		pins = self.mod.AptPins()
+		rules = pins.rules({"Package": "tool", "Version": "5"})
+		self.assertEqual(pins.of_version(rules, "5", [{}]), 2)
+		self.assertEqual(pins.of_release({"a": "stable", "n": "trixie"}), 4)
 
 	def test_what_only_a_lower_release_has_comes_from_there(self):
 		self.assertEqual(self.plan("extra"), {"extra": "9"})

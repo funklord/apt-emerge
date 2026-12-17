@@ -469,6 +469,11 @@ Portage's way of naming a repository, or apt's
 .BR cmake/trixie-backports .
 What the package needs may come from that release too. Without it, a release
 that asks not to be used automatically is left alone, as apt leaves it.
+Pins in
+.I /etc/apt/preferences
+and
+.I preferences.d
+are kept by both backends.
 .PP
 A multiarch qualifier such as
 .B sl:i386
