@@ -4174,6 +4174,11 @@ def show_removals(be, removals, opts, about_to_ask=False):
 	if any(n in selected for n, _ in removals):
 		selected = selected - set(be._renamed())
 	print_removals(removals, selected)
+	spared = getattr(be, "spared", ())
+	if spared:
+		einfo(f"{', '.join(spared)} would go only for packages that are "
+		      f"recommended, not needed; --no-install-recommends leaves "
+		      f"those out.")
 	if opts["pretend"]:
 		return
 	if opts["ask"]:
@@ -6603,6 +6608,8 @@ def apt_refusal(r):
 
 class AptBackend:
 	name = "apt"
+	no_recommends = False              # --no-install-recommends
+	spared = ()                        # what only recommends would remove
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	purge = False
 	_kept_out = ()                     # `name-` arguments: do not install
@@ -6805,7 +6812,7 @@ class AptBackend:
 		named as arch_name() does."""
 		r = capture(["apt-get", "-s",
 		             "-o", "APT::Get::Show-User-Simulation-Note=0"]
-		            + self._action, env=parse_env())
+		            + self._lean() + self._action, env=parse_env())
 		self.left_out = kept_back(r.stdout)
 		if r.returncode != 0:
 			said = apt_refusal(r)
@@ -6822,6 +6829,20 @@ class AptBackend:
 		if "--allow-downgrades" not in self._action:
 			self._action[1:1] = downgrade_consent(raw)
 		return r.stdout, raw
+
+	def _lean(self):
+		"""The apt arguments --no-install-recommends puts in every run."""
+		return ["--no-install-recommends"] * self.no_recommends
+
+	def _spared(self):
+		"""Of the planned removals, those a merge without recommended
+		packages would not need."""
+		r = capture(["apt-get", "-s", "--no-install-recommends"]
+		            + self._action, env=parse_env())
+		if r.returncode != 0:
+			return []
+		gone = {n for n, _ in apt_removals(r.stdout, self._installed_version)}
+		return [n for n, _ in self.removals if n not in gone]
 
 	def resolve(self, targets, update=False, deep=False,
 	            no_dep_upgrade=False, allow=None):
@@ -6889,6 +6910,9 @@ class AptBackend:
 		# with -y, so this is the only place anybody can be told: `emerge -a
 		# postfix` listed postfix, asked, and took exim4 away unmentioned.
 		self.removals = apt_removals(stdout, self._installed_version)
+		if self.removals and atoms and not (members or self.no_recommends
+		                                    or no_dep_upgrade):
+			self.spared = self._spared()
 		sizes = self._sizes([n for n, *_ in raw])
 		merges = [(n, new, old, sizes.get(n, 0), "ebuild", "")
 		          for n, new, old in raw]
@@ -6916,7 +6940,8 @@ class AptBackend:
 		print()
 		conf = load_conf()
 		if opts["fetchonly"]:
-			rc = run(["apt-get", "-y", "-d"] + self._action).returncode
+			rc = run(["apt-get", "-y", "-d"] + self._lean()
+			         + self._action).returncode
 			if rc == 0:
 				einfo("Fetch complete.")
 			sys.exit(rc)
@@ -6948,7 +6973,8 @@ class AptBackend:
 		proc = start(
 		    ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0",
 		     "-o", "Dpkg::Options::=--force-confold",
-		     "-o", "Dpkg::Options::=--force-confdef"] + self._action,
+		     "-o", "Dpkg::Options::=--force-confdef"] + self._lean()
+		    + self._action,
 		    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 		    env=parse_env(**NONINTERACTIVE))
 		def translate(line):
@@ -7390,7 +7416,7 @@ class AptBackend:
 		put to the user first -- build-dep takes away one -dev package to
 		install another, and a pypi- or cargo- build's dependencies are
 		known only once its source is unpacked, after the plan was shown."""
-		args = list(args)
+		args = self._lean() + list(args)
 		sim = capture(["apt-get", "-s", "-qq", *args])
 		if sim.returncode == 0:
 			if "--allow-downgrades" not in args:
@@ -9754,6 +9780,12 @@ Options:
                  still joins @selected, so `emerge -n foo` is how to keep
                  something that came in as a dependency.
 
+   --no-install-recommends
+                 Leave out what the packages only recommend, for this run:
+                 a smaller merge, and at times one that removes nothing
+                 where the whole would. The name is apt-get's. The dpkg
+                 backend never installs what is only recommended.
+
    --onlydeps (-o)
                  Merge what the packages need, and not the packages. Nothing
                  is recorded in @selected, so --depclean takes it all again
@@ -10443,7 +10475,8 @@ def main(argv):
 	                           "buildpkg", "buildpkgonly", "dispatch",
 	                           "no_dep_upgrade", "no_verify", "noreplace",
 	                           "onlydeps", "keep_going", "tree", "changelog",
-	                           "config", "resume", "purge", "eclean")}
+	                           "config", "resume", "purge", "eclean",
+	                           "no_recommends")}
 	pkgs, backend_flag = [], None
 	# Read --backend= before the loop, not during it. `--info` and `-V`
 	# answer and return from inside the loop, so with the flag read in
@@ -10486,6 +10519,8 @@ def main(argv):
 			if val not in ("y", "n"):
 				eerror(f"--color takes y or n, got '{val}'."); sys.exit(1)
 			set_color(val == "y"); continue
+		if arg == "--no-install-recommends":
+			opts["no_recommends"] = True; continue
 		if arg in ("--purge", "--eclean"):
 			opts[arg[2:]] = True; continue
 		if arg == "--keep-going":
@@ -10636,6 +10671,7 @@ def main(argv):
 	be = pick_backend(backend_flag, pretend=opts["pretend"])
 	be.exclude = opts.get("exclude", [])
 	be.onlydeps = opts["onlydeps"]
+	be.no_recommends = opts["no_recommends"]
 	be.purge = opts["purge"]
 	if be.purge and not (opts["unmerge"] or opts["depclean"]):
 		eerror("--purge goes with --unmerge or --depclean."); sys.exit(1)

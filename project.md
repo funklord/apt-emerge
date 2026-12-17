@@ -3014,6 +3014,15 @@ atom typed with a version. It goes in now wherever the simulation takes
 something down, a build's dependencies included: apt does so by itself only
 for a pin above 1000, which is the admin asking for it.
 
+### Recommends can be left out (2026-12-17)
+
+`emerge -n clang` on -01 planned the removal of two packages through a
+*recommended* lib32gcc-s1, and only apt could be told not to. The option is
+`--no-install-recommends`, apt-get's own name: Portage has none for it, and a
+new word would have to be learnt by people who know this one. Where a plan
+for named packages removes something, a second simulation without recommends
+says which of the removals that spares.
+
 ### A daemon held apt's output and emerge waited for it (2026-12-15)
 
 Reported from ~/claude (funklapthai and acemagic-s1, Devuan 6, 1.12-002):

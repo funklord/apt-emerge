@@ -274,6 +274,12 @@ them. One named on the command line still joins
 .BR @selected ,
 so this is how to keep something that came in as a dependency.
 .TP
+.B --no-install-recommends
+Leave out what the packages only recommend, for this run: a smaller merge, and
+at times one that removes nothing where the whole would. The name is
+.BR apt-get (8)'s.
+The dpkg backend never installs what is only recommended.
+.TP
 .BR --onlydeps ", " -o
 Merge what the packages need, and not the packages. Nothing is recorded in
 .BR @selected .

@@ -830,7 +830,8 @@ class AptBackendEndToEnd(Narrated):
 		return subprocess.run(cmd, capture_output=True, text=True,
 		                      env=self.env, **kw)
 
-	def make_deb(self, name, version, depends=None, conflicts=None):
+	def make_deb(self, name, version, depends=None, conflicts=None,
+	             recommends=None):
 		d = os.path.join(self.dir, "build", f"{name}_{version}")
 		shutil.rmtree(d, ignore_errors=True)
 		os.makedirs(os.path.join(d, "DEBIAN"))
@@ -839,6 +840,8 @@ class AptBackendEndToEnd(Narrated):
 		       "Architecture: all", "Maintainer: t <t@t>"]
 		if depends:
 			ctl.append(f"Depends: {depends}")
+		if recommends:
+			ctl.append(f"Recommends: {recommends}")
 		if conflicts:
 			ctl.append(f"Conflicts: {conflicts}")
 		ctl.append(f"Description: test package {name}")
@@ -1189,6 +1192,25 @@ class AptBackendEndToEnd(Narrated):
 			r = self.sh("dpkg", f"--root={self.sysroot}", "--force-not-root",
 			            "-i", newer)
 			self.assertEqual(r.returncode, 0, r.stderr)
+
+	def test_recommends_can_be_left_out(self):
+		self.make_deb("emtest-app", "1.0", recommends="emtest-extra")
+		self.make_deb("emtest-extra", "1.0", conflicts="emtest-old")
+		self.make_deb("emtest-old", "1.0")
+		self.publish()
+		self.m = self.load()
+		self.emerge("emtest-old")
+		self.emerge("-p", "emtest-app")
+		out = "\n".join(self.narration)
+		self.assertIn("emtest-old would go only for packages that are "
+		              "recommended", out)
+		self.narration.clear()
+		self.emerge("-p", "--no-install-recommends", "emtest-app")
+		out = "\n".join(self.narration)
+		self.assertNotIn("uninstall", out)
+		self.emerge("--no-install-recommends", "emtest-app")
+		self.assertEqual(self.installed(),
+		                 {"emtest-old": "1.0", "emtest-app": "1.0"})
 
 	def test_a_refusal_names_what_is_unmet(self):
 		self.make_deb("emtest-app", "1.0", depends="emtest-lib (>= 2)")
