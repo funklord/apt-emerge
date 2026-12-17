@@ -3860,7 +3860,7 @@ INDEX_FIELDS = frozenset((
     "Package", "Version", "Architecture", "Source", "Essential", "Priority",
     "Depends", "Pre-Depends", "Provides", "Conflicts", "Breaks", "Replaces",
     "Filename", "Size", "SHA256", "Installed-Size", "Description",
-    "X-Emerge-Priority", "X-Emerge-Suites"))
+    "X-Emerge-Priority", "X-Emerge-Suites", "X-Emerge-Origin"))
 
 def index_stanzas(lines):
 	"""The stanzas of a Packages index, from its lines one at a time and with
@@ -3955,10 +3955,12 @@ def merge_tree(merges, stanzas):
 			stack += [(c, depth + 1) for c in reversed(children[name])]
 	return order, depths
 
-def print_merge_list(merges, verbose, depths=None):
+def print_merge_list(merges, verbose, depths=None, origins=None):
 	"""merges: [(name, newver, oldver|None, size_bytes, kind, use)]
     kind: 'ebuild' (source build / normal merge) | 'binary' (dep .deb)
-    `depths` indents each line, as merge_tree() works them out."""
+    `depths` indents each line, as merge_tree() works them out. `origins`,
+    {name: who publishes it}, is shown with `verbose` as Portage shows the
+    repository: foo-1.0::gentoo."""
 	n_new = n_up = n_down = n_re = 0
 	dl = 0
 	rebuilt, upgraded, ending = [], [], []
@@ -3974,6 +3976,9 @@ def print_merge_list(merges, verbose, depths=None):
 		line = (f"[{label}  {col(flag)}    ] "
 		        + "  " * (depths[at] if depths else 0) +
 		        f"{BGREEN(name + '-' + newver)}")
+		origin = verbose and (origins or {}).get(name)
+		if origin:
+			line += f"::{origin}"
 		if flag in "UD":
 			line += f" [{BLUE(oldver)}]"
 		# flag upgrades/downgrades of packages the running session is using,
@@ -5192,17 +5197,20 @@ def release_header(text, suite):
 	for line in (text or "").splitlines():
 		key, colon, value = line.partition(":")
 		if colon and key in ("Suite", "Codename", "NotAutomatic",
-		                     "ButAutomaticUpgrades"):
+		                     "ButAutomaticUpgrades", "Origin"):
 			fields[key] = value.strip()
 	priority = 500
 	if fields.get("NotAutomatic") == "yes":
 		priority = 100 if fields.get("ButAutomaticUpgrades") == "yes" else 1
 	names = {suite.strip("./"), fields.get("Suite", ""),
 	         fields.get("Codename", "")} - {""}
-	if priority == 500 and not names:
+	origin = repo_label(fields.get("Origin", ""))
+	if priority == 500 and not names and not origin:
 		return b""                      # a directory of .debs: nothing to say
 	return (f"X-Emerge-Priority: {priority}\n"
-	        f"X-Emerge-Suites: {' '.join(sorted(names))}\n\n").encode()
+	        f"X-Emerge-Suites: {' '.join(sorted(names))}\n"
+	        + (f"X-Emerge-Origin: {origin}\n" if origin else "")
+	        + "\n").encode()
 
 def pick_candidate(by_priority, installed):
 	"""apt's candidate among `{priority: newest stanza}`: the highest
@@ -5515,16 +5523,18 @@ class DpkgBackend:
 		if not self.pkgs or all_versions:
 			best = {}                  # name -> {priority: newest stanza}
 			for fn in os.listdir(TREE_DIR):
-				priority, suites = 500, ()
+				priority, suites, origin = 500, (), ""
 				for st in read_index(os.path.join(TREE_DIR, fn)):
 					if "X-Emerge-Priority" in st:
 						priority = int(st["X-Emerge-Priority"])
 						suites = st.get("X-Emerge-Suites", "").split()
+						origin = st.get("X-Emerge-Origin", "")
 						continue
 					name = st.get("Package")
 					if not name or "Version" not in st:
 						continue
 					st["_priority"], st["_suites"] = priority, suites
+					st["_origin"] = origin
 					if allvers is not None:
 						allvers.setdefault(name, []).append(st)
 					mine = best.setdefault(name, {})
@@ -5764,6 +5774,11 @@ class DpkgBackend:
 		"""Names on hold, which dpkg keeps as the first word of a status."""
 		return {n for n, st in (inst or installed_state()).items()
 		        if st.get("Status", "").startswith("hold ")}
+
+	@property
+	def origins(self):
+		"""{name: who publishes it} for the plan, as the apt backend's."""
+		return {st["Package"]: st.get("_origin") for st in self._plan}
 
 	def plan_stanzas(self, merges):
 		"""{name: stanza} at the versions planned, for --tree."""
@@ -6580,6 +6595,22 @@ def apt_installs(simulation, version_of):
 			out.append((name, m[4], m[3] or version_of(name)))
 	return out
 
+def repo_label(origin):
+	"""A Release file's Origin as one word: ::Debian-Backports."""
+	return "-".join(origin.split())
+
+def apt_origins(simulation):
+	"""{name: who publishes it} for what an `apt-get -s` run would install:
+    the Origin of the release, which is what tells a package of one's own
+    repository from the distribution's of the same name."""
+	out = {}
+	for line in simulation.splitlines():
+		m = re.match(r"^Inst ([^\s:]+)(:\S+)?(?: \[[^\]]+\])? "
+		             r"\(\S+ ([^:,()]+):", line)
+		if m:
+			out[arch_name(m[1], m[2])] = repo_label(m[3])
+	return out
+
 def downgrade_consent(installs):
 	"""The apt argument for a plan that takes something down: without it
     apt refuses under -y what its own simulation planned. It does so for a
@@ -6611,6 +6642,7 @@ class AptBackend:
 	name = "apt"
 	no_recommends = False              # --no-install-recommends
 	spared = ()                        # what only recommends would remove
+	origins = {}                       # apt_origins() of the last simulation
 	exclude, onlydeps = (), False      # the merge options, set by main()
 	purge = False
 	_kept_out = ()                     # `name-` arguments: do not install
@@ -6826,6 +6858,7 @@ class AptBackend:
 			if m:
 				said += maybe_meant(m[1], self._names())
 			raise RuntimeError(said + resume_hint())
+		self.origins = apt_origins(r.stdout)
 		raw = apt_installs(r.stdout, self._installed_version)
 		if "--allow-downgrades" not in self._action:
 			self._action[1:1] = downgrade_consent(raw)
@@ -7268,6 +7301,7 @@ class AptBackend:
 			    gone for gone in apt_removals(r.stdout,
 			                                  self._installed_version)
 			    if gone not in self.removals]
+			self.origins = {**apt_origins(r.stdout), **self.origins}
 			for dep, new, old in apt_installs(r.stdout,
 			                                  self._installed_version):
 				if dep not in seen:
@@ -9886,7 +9920,8 @@ Options:
                  old the package lists are.
 
    --verbose (-v)
-                 Expanded display: per-package download sizes and a total.
+                 Expanded display: who publishes each package, as in
+                 sl-5.02-1+b1::Debian, its download size, and a total.
 
 Sets:
    @world        @selected plus @system.
@@ -10869,7 +10904,8 @@ def main(argv):
 		if opts["pretend"] or opts["ask"] or opts["verbose"]:
 			print("\nThese are the packages that would be merged, "
 			      "in order:\n")
-			print_merge_list(merges, opts["verbose"])
+			print_merge_list(merges, opts["verbose"],
+			                 origins=getattr(be, "origins", None))
 		show_removals(be, be.removals, opts, about_to_ask=True)
 		if opts["pretend"]:
 			return
@@ -11040,11 +11076,13 @@ def _finish_merge(be, merges, pkgs, opts):
 			print("\nThese are the packages that would be merged, "
 			      "each below what needs it:\n")
 			rows, depths = merge_tree(merges, be.plan_stanzas(merges))
-			print_merge_list(rows, opts["verbose"], depths)
+			print_merge_list(rows, opts["verbose"], depths,
+			                 getattr(be, "origins", None))
 		else:
 			print("\nThese are the packages that would be merged, "
 			      "in order:\n")
-			print_merge_list(merges, opts["verbose"])
+			print_merge_list(merges, opts["verbose"],
+			                 origins=getattr(be, "origins", None))
 		if opts["changelog"]:
 			if be.name == "apt":
 				print_changelogs(be, merges[:len(merges) - len(pypi)])

@@ -353,6 +353,12 @@ is unaffected. Half-supporting it is the one answer nobody wanted.
 - `-b`/`--buildpkg`, `-B`/`--buildpkgonly` (apt only).
 - `--dispatch-conf` / `--etc-update` (config merging).
 - `--no-dep-upgrade`, `--with pkg,pkg` (see below).
+- `-pv` names who publishes each package, `snurra-0.28::debrepo`
+  (2026-12-17), in Portage's place for the repository. It is the Release
+  file's Origin, not the suite: debrepo's suite is Devuan's codename, and
+  the question, asked 145 times of `apt-cache policy` in twelve days of
+  sessions here, is whose package this is. So what is shown is not always
+  what `pkg::release` takes, which is a suite or codename, as apt's is.
 - **Portage's option grammar** is brought to one spelling by `portage_args()`
   before `main()` reads it: `--ask n`, `--ask=n`, `-j4`, `--backtrack 30`,
   and `EMERGE_DEFAULT_OPTS` in front. What asks for something that already

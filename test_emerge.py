@@ -3702,6 +3702,30 @@ class TestNduForeignArchitecture(unittest.TestCase):
 			self.assertEqual(be._action[2:], want)
 
 
+class TestAptOrigins(unittest.TestCase):
+	def test_who_publishes_each_package_is_read_from_the_plan(self):
+		mod = load()
+		mod.native_arch = lambda default="": "amd64"
+		self.assertEqual(mod.apt_origins(
+		    "Inst snurra [0.27] (0.28 debrepo:excalibur [amd64])\n"
+		    "Inst tdm (4:14 Trinity Desktop Environment:mirror.org [amd64])\n"
+		    "Inst openvpn (2.6 Debian:13.1/stable, Debian-Security:13/s "
+		    "[amd64]) []\n"
+		    "Inst local (1 [all])\n"
+		    "Conf snurra (0.28 debrepo:excalibur [amd64])\n"),
+		    {"snurra": "debrepo", "tdm": "Trinity-Desktop-Environment",
+		     "openvpn": "Debian"})
+
+	def test_the_list_shows_it_under_verbose_only(self):
+		mod = load()
+		for verbose in (True, False):
+			buf = io.StringIO()
+			with contextlib.redirect_stdout(buf):
+				mod.print_merge_list([("sl", "1", None, 0, "ebuild", "")],
+				                     verbose, origins={"sl": "debrepo"})
+			self.assertEqual("sl-1::debrepo" in buf.getvalue(), verbose)
+
+
 class TestAptRefusal(unittest.TestCase):
 	"""apt before 3 blames held packages for everything and lists the cause
     on stdout; apt 3 gives it with the error."""
@@ -4929,6 +4953,12 @@ class TestReleaseRanks(unittest.TestCase):
 	def plan(self, *atoms, **kw):
 		be = self.mod.DpkgBackend(pretend=True)
 		return {m[0]: m[1] for m in be.resolve(list(atoms), **kw)}
+
+	def test_the_publisher_is_kept_with_the_release(self):
+		self.tree("ours", "Origin: My Own Repo\nSuite: main\n", mine="1")
+		be = self.mod.DpkgBackend(pretend=True)
+		be.resolve(["mine", "vpn"])
+		self.assertEqual(be.origins, {"mine": "My-Own-Repo", "vpn": ""})
 
 	def test_priority_beats_version(self):
 		self.assertEqual(self.plan("vpn"), {"vpn": "2.6"})
@@ -6746,7 +6776,9 @@ class TestPackaging(unittest.TestCase):
 			    [("libgl1-mesa-dri", "25.0.7-2+deb13u1", "25.0.7-2",
 			      46284, "ebuild", ""),
 			     ("libglx-mesa0", "25.0.7-2+deb13u1", "25.0.7-2",
-			      143360, "ebuild", "")], True)
+			      143360, "ebuild", "")], True,
+			    origins={"libgl1-mesa-dri": "Debian",
+			             "libglx-mesa0": "Debian"})
 		for line in buf.getvalue().splitlines()[:2]:
 			self.assertIn(line, readme,
 			              "the README's session example is not what "
@@ -6758,7 +6790,8 @@ class TestPackaging(unittest.TestCase):
 		buf = io.StringIO()
 		with contextlib.redirect_stdout(buf):
 			mod.print_merge_list([("sl", "5.02-1+b1", None, 13210,
-			                       "ebuild", "")], True)
+			                       "ebuild", "")], True,
+			                     origins={"sl": "Debian"})
 		lines = [l for l in buf.getvalue().splitlines() if l.strip()]
 		for line in lines:
 			self.assertIn(line, readme,
@@ -7404,7 +7437,8 @@ class TestArgParsing(unittest.TestCase):
 
 	def test_verbose_reaches_the_merge_list(self):
 		seen = []
-		self.mod.print_merge_list = lambda merges, verbose: seen.append(verbose)
+		self.mod.print_merge_list = lambda merges, verbose, **kw: (
+		    seen.append(verbose))
 		self.mod.check_space = lambda *a: None
 
 		class B:

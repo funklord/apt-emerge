@@ -101,7 +101,7 @@ Calculating dependencies... done!
 
 These are the packages that would be merged, in order:
 
-[ebuild  N    ] sl-5.02-1+b1 12.9 KiB
+[ebuild  N    ] sl-5.02-1+b1::Debian 12.9 KiB
 
 Total: 1 packages (0 upgrades, 1 new), Size of downloads: 0.0 MiB
 ```
@@ -221,8 +221,8 @@ derived from the live session — the processes that *are* your session and
 the code they have loaded — rather than a hardcoded list:
 
 ```console
-[ebuild  U    ] libgl1-mesa-dri-25.0.7-2+deb13u1 [25.0.7-2] (session rebuild) 45.2 KiB
-[ebuild  U    ] libglx-mesa0-25.0.7-2+deb13u1 [25.0.7-2] (session rebuild) 140.0 KiB
+[ebuild  U    ] libgl1-mesa-dri-25.0.7-2+deb13u1::Debian [25.0.7-2] (session rebuild) 45.2 KiB
+[ebuild  U    ] libglx-mesa0-25.0.7-2+deb13u1::Debian [25.0.7-2] (session rebuild) 140.0 KiB
 ```
 
 A running program keeps the files it started with, so neither a Debian
