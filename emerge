@@ -10050,7 +10050,8 @@ Options:
                  Leave packages that are already installed as they are,
                  rather than re-merging them. One named on the command line
                  still joins @selected, so `emerge -n foo` is how to keep
-                 something that came in as a dependency.
+                 something that came in as a dependency. A .deb file is
+                 left alone where its version is the one installed.
 
    --no-install-recommends
                  Leave out what the packages only recommend, for this run:
@@ -10316,6 +10317,15 @@ def atom_name(atom):
 	if atom.endswith(".deb") or atom.startswith(("./", "../", "/")):
 		return atom
 	return re.split(r"[=/]", atom)[0]
+
+def deb_identity(path):
+	"""(name, version) of the package in a .deb, the name as apt gives it;
+	the path itself where it cannot be read, for whoever installs it to say."""
+	r = capture(["dpkg-deb", "-f", path, "Package", "Version", "Architecture"])
+	st = next(parse_stanzas(r.stdout), {}) if r.returncode == 0 else {}
+	if not {"Package", "Version"} <= set(st):
+		return path, ""
+	return arch_name(st["Package"], st.get("Architecture")), st["Version"]
 
 def translate_atom(atom):
 	"""A Portage atom in Debian's vocabulary, or a complaint that fits.
@@ -11104,6 +11114,8 @@ def main(argv):
 		for p in pkgs:
 			name = atom_name(p)
 			ver = p[len(name) + 1:]
+			if p.endswith(".deb"):
+				name, ver = deb_identity(p)
 			name = be.identify(name, inst)
 			if name and ver in ("", inst[bare(name)]["Version"]):
 				have.append(name); continue

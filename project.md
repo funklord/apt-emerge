@@ -3058,6 +3058,14 @@ Holds are now read from dpkg's status file, sizes and `--tree` share one
 version's), and `apt-mark showmanual` is skipped where all that is named is
 new. Left: the simulation, that one `show`, and the merge itself.
 
+### A named file is merged again, like a named package (2026-12-30)
+
+`emerge ./x.deb` at the version already installed reinstalls it, where apt
+does nothing (reported from snurra, 2026-12-20). Kept: `emerge x` does the
+same, as in Portage, and a rebuild under an unchanged version is what a file
+is often for. A script that wants apt's answer says `-n` or `-u`. `-n` did
+not look inside the file and reinstalled it too; it does now.
+
 ### A daemon held apt's output and emerge waited for it (2026-12-15)
 
 Reported from ~/claude (funklapthai and acemagic-s1, Devuan 6, 1.12-002):

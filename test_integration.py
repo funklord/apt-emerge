@@ -1154,6 +1154,18 @@ class AptBackendEndToEnd(Narrated):
 		self.assertEqual(self.installed()["emtest-lib"], "1.0")
 		self.assertIn("emtest-extra", self.installed())
 		self.assertLessEqual({"emtest-lib", "emtest-extra"}, self.manual())
+		with self.subTest("a file at the version installed is left alone"):
+			ran = []
+			self.m.AptBackend.merge = lambda *a: ran.append(a)
+			here = os.path.join(self.repo, "emtest-lib_1.0_all.deb")
+			self.emerge("-n", here)
+			self.assertEqual(ran, [])
+			self.emerge(here)
+			self.assertEqual(len(ran), 1)
+		with self.subTest("and one at another version is not"):
+			self.emerge("-n", os.path.join(self.repo,
+			                               "emtest-lib_2.0_all.deb"))
+			self.assertEqual(len(ran), 2)
 
 	def test_an_exact_version_joins_world_like_any_other(self):
 		"""It was compared as `name=version` with the name apt was given,
