@@ -5246,9 +5246,10 @@ class TestUpdateNotes(unittest.TestCase):
 		self.mod.ewarn = self.mod.einfo = self.said.append
 
 		class R:
-			returncode, stdout, stderr = 0, "libfoo\n", ""
+			returncode, stdout, stderr = 0, "", ""
 		self.mod.capture = lambda cmd, env=None: R
 		self.be = self.mod.AptBackend()
+		self.be._held = lambda: {"libfoo"}
 		self.be.last_sync = lambda: self.synced
 		self.synced = time.time()
 
@@ -9526,6 +9527,9 @@ class TestMergeAftermath(unittest.TestCase):
 		self.marked = []
 		self.manual = set()
 		self.be._manual_set = lambda: set(self.manual)
+		self.mod.installed_state = lambda: dict.fromkeys(self.manual, {})
+		self.undone = {}
+		self.mod.half_done = lambda: self.undone
 
 		class R:
 			stdout, stderr, returncode = "", "", 0
@@ -9612,6 +9616,47 @@ class TestMergeAftermath(unittest.TestCase):
 		        stdout="foo\n", stderr="", returncode=0))[1]
 		self.run_merge(0, {"fetchonly": False, "oneshot": True})
 		self.assertIn(["apt-mark", "auto", "foo"], self.marked)
+
+	def test_marks_are_asked_for_only_where_there_can_be_any(self):
+		"""Each question costs opening apt's cache, and what is not installed
+		yet has no mark."""
+		asked = []
+		self.be._manual_set = lambda: asked.append(1) or set()
+		self.run_merge(0)
+		self.assertEqual(asked, [])
+		with self.subTest("half configured is new to the plan and has one"):
+			self.undone = {"foo": {}}
+			self.run_merge(0)
+			self.assertEqual(asked, [1])
+			self.undone = {}
+		with self.subTest("a removal, whose mark its new name takes"):
+			self.be._action = ["install", "foo"]
+			self.be.removals = [("old-foo", "1")]
+			self.be.plan_stanzas = lambda merges: {}
+			self.run_merge(0)
+			self.assertEqual(asked, [1, 1])
+
+	def test_a_plan_is_looked_up_once(self):
+		asked = []
+		self.be._read_stanzas = lambda merges: asked.append(1) or {
+		    "foo": {"Size": "7"}}
+		self.be.plan_stanzas([("foo", "1.0", None)])
+		got = self.be.plan_stanzas([("foo", "1.0", None, 7, "ebuild", "")])
+		self.assertEqual((got["foo"]["Size"], asked), ("7", [1]))
+		self.be.plan_stanzas([("foo", "2.0", None)])
+		self.assertEqual(asked, [1, 1])
+
+	def test_holds_are_read_from_the_status_file(self):
+		self.mod.NATIVE = "amd64"
+		self.mod.capture = None               # nothing is run for it
+		stanza = "Package: {}\nStatus: {} ok installed\nArchitecture: {}\n\n"
+		with tempfile.NamedTemporaryFile("w", suffix=".status") as f:
+			self.mod.STATUS = f.name
+			f.write(stanza.format("a", "install", "amd64")); f.flush()
+			self.assertEqual(self.be._held(), set())
+			f.write(stanza.format("b", "hold", "amd64")
+			        + stanza.format("c", "hold", "i386")); f.flush()
+			self.assertEqual(self.be._held(), {"b", "c:i386"})
 
 	def test_without_oneshot_it_reports_recording(self):
 		out = self.run_merge(0)

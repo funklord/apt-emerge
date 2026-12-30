@@ -3049,6 +3049,15 @@ apt-get run apt(8)'s 120 seconds, unless apt.conf sets
 `DPkg::Lock::Timeout`, and `stream_apt` says once whom it waits for. `--sync`
 does not wait, and neither does the dpkg backend.
 
+### What emerge asks apt, and what it costs (2026-12-30)
+
+Reported from host-test: emerge took 2.6 times apt. Each apt tool opens
+apt's whole cache, about 2 s in a container, whose apt keeps none on disk.
+Holds are now read from dpkg's status file, sizes and `--tree` share one
+`apt-cache show` at the planned versions (sizes had been the newest
+version's), and `apt-mark showmanual` is skipped where all that is named is
+new. Left: the simulation, that one `show`, and the merge itself.
+
 ### A daemon held apt's output and emerge waited for it (2026-12-15)
 
 Reported from ~/claude (funklapthai and acemagic-s1, Devuan 6, 1.12-002):

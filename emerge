@@ -6862,6 +6862,7 @@ class AptBackend:
 	_kept_out = ()                     # `name-` arguments: do not install
 	download_dir = property(lambda self: APT_ARCHIVES)
 	left_out = ([], 0)                 # kept_back() of the last simulation
+	_stanzas = (None, {})              # the last plan_stanzas(), and its plan
 
 	@staticmethod
 	def last_sync():
@@ -6970,9 +6971,16 @@ class AptBackend:
 		self._merges = merges
 		return merges
 
+	def plan_stanzas(self, merges):
+		"""{name: stanza} at the versions planned, asked of apt once for one
+		plan: its sizes, the room it needs and --tree all want them."""
+		plan = [m[:2] for m in merges]
+		if self._stanzas[0] != plan:
+			self._stanzas = plan, self._read_stanzas(merges)
+		return self._stanzas[1]
+
 	@staticmethod
-	def plan_stanzas(merges):
-		"""{name: stanza} at the versions planned, for --tree."""
+	def _read_stanzas(merges):
 		out = {}
 		want = [f"{m[0]}={m[1]}" for m in merges]
 		for i in range(0, len(want), 200):
@@ -7161,8 +7169,9 @@ class AptBackend:
 		if self.removals and atoms and not (members or self.no_recommends
 		                                    or no_dep_upgrade):
 			self.spared = self._spared()
-		sizes = self._sizes([n for n, *_ in raw])
-		merges = [(n, new, old, sizes.get(n, 0), "ebuild", "")
+		stanzas = self.plan_stanzas(raw)
+		merges = [(n, new, old, int(stanzas.get(n, {}).get("Size", 0)),
+		           "ebuild", "")
 		          for n, new, old in raw]
 		on_hold = self._held().intersection(
 		    [m[0] for m in merges if m[2] and m[1] != m[2]]
@@ -7216,8 +7225,13 @@ class AptBackend:
 		vers  = {m[0]: m[1] for m in merges}
 		# snapshot before the install: apt marks everything it is told to
 		# install as manual, so afterwards there is no way to tell which of
-		# them were already in @world beforehand
-		was_manual = self._manual_set()
+		# them were already in @world beforehand. What is not here at all has
+		# no mark, so where that is all we name there is nothing to ask; a
+		# package left half done has one, though the plan calls it new.
+		here = {**installed_state(), **half_done()}
+		was_manual = (self._manual_set() if self.removals
+		              or any(bare(n) in here for n in self._named_packages())
+		              else set())
 		proc = start(
 		    ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0",
 		     "-o", "Dpkg::Options::=--force-confold",
@@ -7316,10 +7330,16 @@ class AptBackend:
 
 	@staticmethod
 	def _held():
-		"""Names apt-mark has on hold: foreign ones as foo:i386, like ours."""
-		return {l.strip() for l in
-		        capture(["apt-mark", "showhold"]).stdout.splitlines()
-		        if l.strip()}
+		"""Names on hold: foreign ones as foo:i386, as apt-mark says them.
+		From dpkg's own file, which is where apt-mark reads them, after it
+		has opened apt's whole cache."""
+		with open(STATUS, errors="replace") as f:
+			text = f.read()
+		if "\nStatus: hold " not in text:
+			return set()
+		return {arch_name(st["Package"], st.get("Architecture"))
+		        for st in parse_stanzas(text)
+		        if st.get("Status", "").startswith("hold ")}
 
 	@staticmethod
 	@contextlib.contextmanager
