@@ -1,3 +1,12 @@
+apt-emerge (1.14) unstable; urgency=medium
+
+  * A merge waits up to two minutes for another package manager to finish
+    instead of failing at once, and says whom it waits for.
+  * Plans and merges are faster, most of all in containers.
+  * -n leaves a .deb file alone whose version is the one installed.
+
+ -- Nabeel Sowan <nabeel@vibes.se>  Wed, 30 Dec 2026 21:45:29 +0100
+
 apt-emerge (1.13-002) unstable; urgency=medium
 
   * Without apt, the pins in /etc/apt/preferences and preferences.d are
