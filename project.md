@@ -3038,6 +3038,17 @@ new word would have to be learnt by people who know this one. Where a plan
 for named packages removes something, a second simulation without recommends
 says which of the removals that spares.
 
+### A merge waits for another one to finish (2026-12-30)
+
+`emerge -u fmake` upgraded nothing on the ml350 on 2026-12-24 and was
+reported as exit 0. The status was the reporting script's: in bash `echo
+"$(hostname) $?"` prints hostname's. The merge had started while another
+session's apt-get held dpkg's lock, and apt-get, unlike apt(8), gives up at
+once (exit 100, which emerge passed on). `lock_wait()` gives every changing
+apt-get run apt(8)'s 120 seconds, unless apt.conf sets
+`DPkg::Lock::Timeout`, and `stream_apt` says once whom it waits for. `--sync`
+does not wait, and neither does the dpkg backend.
+
 ### A daemon held apt's output and emerge waited for it (2026-12-15)
 
 Reported from ~/claude (funklapthai and acemagic-s1, Devuan 6, 1.12-002):

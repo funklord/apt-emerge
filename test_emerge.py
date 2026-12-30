@@ -4874,6 +4874,7 @@ class TestBuildChangesAreShown(unittest.TestCase):
 	def setUp(self):
 		self.mod = load()
 		self.mod.eerror = lambda m: None
+		self.mod.lock_wait = lambda: []
 		self.be = self.mod.AptBackend()
 		self.be._manual_set = lambda: {"libcurl4-openssl-dev"}
 		self.calls = []
@@ -8945,6 +8946,24 @@ class TestStreamApt(unittest.TestCase):
 		self.assertIn("chatter line 999", out)
 		self.assertNotIn("chatter line 100\n", out)
 
+	def test_waiting_for_a_lock_is_said_once(self):
+		line = (b"Waiting for cache lock: Could not get lock "
+		        b"/var/lib/dpkg/lock-frontend. It is held by process 331 "
+		        b"(apt-get)...\n")
+		_, out = self.relay(line * 9 + b"Unpacking foo\n", 0)
+		self.assertEqual(out.count("Waiting for another package manager"), 1)
+		self.assertIn("process 331 (apt-get)", out)
+		self.assertNotIn("cache lock", out)
+
+	def test_a_wait_the_admin_set_is_kept(self):
+		mod = load()
+		said = types.SimpleNamespace(stdout="", returncode=0)
+		mod.capture = lambda cmd, env=None: said
+		self.assertEqual(mod.lock_wait(),
+		                 ["-o", f"DPkg::Lock::Timeout={mod.LOCK_WAIT}"])
+		said.stdout = "WAIT='0'\n"
+		self.assertEqual(mod.lock_wait(), [])
+
 
 class TestADaemonKeepsTheOutputOpen(unittest.TestCase):
 	"""A maintainer script that starts a daemon without redirecting it hands
@@ -9048,6 +9067,7 @@ class TestParsedOutputIsNotTranslated(unittest.TestCase):
 		self.mod.archive_settled = lambda conf, pkgs: 0
 		self.mod.pending_notice = lambda conf: None
 		self.mod.einfo = lambda m: None
+		self.mod.lock_wait = lambda: []
 		self.envs = []
 
 	def record_popen(self):
@@ -9502,6 +9522,7 @@ class TestMergeAftermath(unittest.TestCase):
 		self.mod.pending_notice = lambda conf: self.noticed.append(True)
 		self.mod.ewarn = self.warned.append
 		self.mod.einfo = lambda m: None
+		self.mod.lock_wait = lambda: []
 		self.marked = []
 		self.manual = set()
 		self.be._manual_set = lambda: set(self.manual)

@@ -547,6 +547,18 @@ def stream_lines(pipe, proc=None):
 _FAILURE_RE = re.compile(r"^(E:|W:|dpkg:|dpkg-\w+:|Errors were encountered)"
                          r"|error processing|returned an error code")
 
+# How long a merge waits for another package manager, which is apt(8)'s own
+# default; apt-get's is not to wait at all.
+LOCK_WAIT = 120
+
+def lock_wait():
+	"""apt-get arguments that make a change wait its turn: with several people
+	or programs at one machine, a merge begun during another's failed at once,
+	after the plan was made. An apt.conf that says how long has its way."""
+	key = "DPkg::Lock::Timeout"
+	said = capture(["apt-config", "shell", "WAIT", key]).stdout
+	return [] if said.strip() else ["-o", f"{key}={LOCK_WAIT}"]
+
 def stream_apt(proc, handler, keep=400):
 	"""Relay an apt/dpkg run, translating what we recognise and remembering
     what we don't, so a failure can still be explained.
@@ -558,8 +570,16 @@ def stream_apt(proc, handler, keep=400):
     printed as it arrives; the rest is buffered and dumped only if the run
     actually fails. Returns the exit status."""
 	buffered = []
-	in_error = False
+	in_error = waiting = False
 	for line in stream_lines(proc.stdout, proc):
+		if line.startswith("Waiting for cache lock:"):
+			# apt says so again every second
+			if not waiting:
+				m = re.search(r"held by process (\d+ \([^)]*\))", line)
+				einfo("Waiting for another package manager to finish: "
+				      + (f"process {m[1]}" if m else line))
+			waiting = True
+			continue
 		if handler(line):
 			in_error = False
 			continue
@@ -7168,7 +7188,7 @@ class AptBackend:
 		print()
 		conf = load_conf()
 		if opts["fetchonly"]:
-			rc = run(["apt-get", "-y", "-d"] + self._lean()
+			rc = run(["apt-get", "-y", "-d"] + lock_wait() + self._lean()
 			         + self._action).returncode
 			if rc == 0:
 				einfo("Fetch complete.")
@@ -7201,8 +7221,8 @@ class AptBackend:
 		proc = start(
 		    ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0",
 		     "-o", "Dpkg::Options::=--force-confold",
-		     "-o", "Dpkg::Options::=--force-confdef"] + self._lean()
-		    + self._action,
+		     "-o", "Dpkg::Options::=--force-confdef"] + lock_wait()
+		    + self._lean() + self._action,
 		    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 		    env=parse_env(**NONINTERACTIVE))
 		def translate(line):
@@ -7362,7 +7382,8 @@ class AptBackend:
 		        if getattr(self, "_depclean", False)
 		        else ["purge" if self.purge else "remove"]
 		        + [p for p, _ in removals])
-		cmd = ["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0"] + verb
+		cmd = (["apt-get", "-y", "-q", "-o", "Dpkg::Use-Pty=0"] + lock_wait()
+		       + verb)
 		total = len(removals)
 		proc = start(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
 		             env=parse_env(**NONINTERACTIVE))
@@ -7658,7 +7679,7 @@ class AptBackend:
 			    apt_removals(sim.stdout, self._installed_version)
 			    if n not in self.agreed], opts)
 		with uninterrupted(then_stop=True):
-			r = capture(["apt-get", "-y",
+			r = capture(["apt-get", "-y", *lock_wait(),
 			             "-o", "Dpkg::Options::=--force-confold",
 			             "-o", "Dpkg::Options::=--force-confdef", *args],
 			            env=dpkg_env())
